@@ -90,6 +90,18 @@ impl WriteFence {
         self.patterns.is_empty()
     }
 
+    pub fn allowed_globs(&self) -> Vec<String> {
+        self.allowed_patterns()
+    }
+
+    pub fn forbidden_globs(&self) -> Vec<String> {
+        self.patterns
+            .iter()
+            .filter(|pattern| pattern.kind == Kind::Forbid)
+            .map(|pattern| pattern.raw.clone())
+            .collect()
+    }
+
     fn allowed_patterns(&self) -> Vec<String> {
         self.patterns
             .iter()

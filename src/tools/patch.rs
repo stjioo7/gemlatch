@@ -1,14 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Permissions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use similar::TextDiff;
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 
-use super::args::{PatchEdit, RollbackLastArgs, SafePatchArgs};
-use super::helpers::{bounded, poisoned, problem, read_text, reject_reserved_with_mode};
+use super::args::{FileOpKind, FileOpsArgs, PatchEdit, RollbackLastArgs, SafePatchArgs};
+use super::helpers::{
+    bounded, poisoned, problem, read_text, reject_external_reserved, reject_reserved_with_mode,
+};
 use super::{AgentTools, MAX_FILE_BYTES, MUTATION_RESPONSE_BYTES, ToolError, ToolResult, ToolText};
 use crate::guard::truncate_utf8;
 use crate::read_output::sha256_hex;
@@ -37,14 +39,7 @@ impl AgentTools {
         }
         // No await inside preflight/commit: dropping a cancelled MCP future
         // cannot strand a partially applied batch between rename operations.
-        let task_fence = self
-            .task_bus
-            .as_ref()
-            .map(|bus| match self.bound_task_id.as_deref() {
-                Some(id) => bus.write_fence_for_task(id),
-                None => bus.active_write_fence(),
-            })
-            .transpose()?;
+        let task_fence = self.active_task_fence()?;
         let mut fences = vec![&self.fence];
         if let Some(fence) = &task_fence {
             fences.push(fence);
@@ -140,6 +135,9 @@ impl AgentTools {
                     "safe_patch cannot write back redaction placeholders; no files changed",
                 ));
             }
+            if edit.create && edit.append {
+                return Err(problem("append=true cannot be combined with create=true"));
+            }
             if let Some(expected) = &edit.expected_sha256 {
                 if edit.create {
                     return Err(problem(
@@ -186,10 +184,18 @@ impl AgentTools {
                 indices.insert(path, index);
                 continue;
             }
-            if edit.old_str.is_empty() {
+            if edit.append {
+                if !edit.old_str.is_empty() {
+                    return Err(problem("append=true requires empty or omitted old_str"));
+                }
+                if edit.expect.is_some() {
+                    return Err(problem("expect cannot be combined with append=true"));
+                }
+            } else if edit.old_str.is_empty() {
                 return Err(problem("old_str must not be empty"));
             }
             let path = {
+                self.reject_extra_read_root_write(&edit.path)?;
                 let unrestricted = self.sandbox.is_unrestricted();
                 reject_reserved_with_mode(Path::new(&edit.path), unrestricted)?;
                 let candidate = self.sandbox.resolve_for_write(&edit.path)?;
@@ -227,6 +233,28 @@ impl AgentTools {
                         file.relative
                     )));
                 }
+            }
+            if edit.append {
+                let ensure_newline = edit.ensure_newline.unwrap_or(true);
+                let needs_newline = ensure_newline
+                    && !file.updated.is_empty()
+                    && !file.updated.ends_with('\n')
+                    && !edit.new_str.starts_with('\n');
+                let size = file
+                    .updated
+                    .len()
+                    .checked_add(usize::from(needs_newline))
+                    .and_then(|n| n.checked_add(edit.new_str.len()));
+                if size.is_none_or(|n| n as u64 > MAX_FILE_BYTES) {
+                    return Err(problem(
+                        "patched file exceeds 8MiB safety limit; no files changed",
+                    ));
+                }
+                if needs_newline {
+                    file.updated.push('\n');
+                }
+                file.updated.push_str(&edit.new_str);
+                continue;
             }
             let mut matches = Vec::with_capacity(20);
             let mut count = 0usize;
@@ -416,6 +444,392 @@ impl AgentTools {
         Ok((Some(snapshot_id), response))
     }
 
+    fn active_task_fence(&self) -> ToolResult<Option<WriteFence>> {
+        Ok(self
+            .task_bus
+            .as_ref()
+            .map(|bus| match self.bound_task_id.as_deref() {
+                Some(id) => bus.write_fence_for_task(id),
+                None => bus.active_write_fence(),
+            })
+            .transpose()?)
+    }
+
+    pub async fn file_ops(&self, args: FileOpsArgs, cancel: CancellationToken) -> String {
+        self.bounded_mutation_text(self.file_ops_inner(args, cancel).await)
+            .text
+    }
+
+    pub(super) async fn file_ops_inner(
+        &self,
+        args: FileOpsArgs,
+        cancel: CancellationToken,
+    ) -> ToolResult<ToolText> {
+        const MAX_FILE_OPS: usize = 100;
+        let _operation = self.mutation.lock().await;
+        self.check_mutation()?;
+        if cancel.is_cancelled() {
+            return Err(problem("file_ops cancelled; no files changed"));
+        }
+        if args.ops.is_empty() {
+            return Err(problem("file_ops requires at least one operation"));
+        }
+        if args.ops.len() > MAX_FILE_OPS {
+            return Err(problem(format!(
+                "file_ops supports at most {MAX_FILE_OPS} operations per call"
+            )));
+        }
+
+        let task_fence = self.active_task_fence()?;
+        let mut fences = vec![&self.fence];
+        if let Some(fence) = &task_fence {
+            fences.push(fence);
+        }
+
+        let mut targets: Vec<PreparedOpTarget> = Vec::new();
+        let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut summary_lines: Vec<String> = Vec::with_capacity(args.ops.len());
+        let mut ledger_records: Vec<(String, String)> = Vec::with_capacity(args.ops.len() * 2);
+
+        for op in args.ops {
+            if cancel.is_cancelled() {
+                return Err(problem("file_ops cancelled; no files changed"));
+            }
+            match op.op {
+                FileOpKind::Delete => {
+                    if op.from.is_some() || op.to.is_some() || op.overwrite.is_some() {
+                        return Err(problem(
+                            "delete operation only accepts 'op' and 'path'; no files changed",
+                        ));
+                    }
+                    let raw_path = op
+                        .path
+                        .as_deref()
+                        .ok_or_else(|| problem("delete operation requires 'path'"))?;
+                    let source = self.prepare_existing_op_file(raw_path, &fences)?;
+                    if !touched.insert(source.path.clone()) {
+                        return Err(problem(format!(
+                            "{}: overlapping path in file_ops batch; no files changed",
+                            source.relative
+                        )));
+                    }
+                    summary_lines.push(format!("- delete  {}", source.relative));
+                    ledger_records.push((
+                        source.relative.clone(),
+                        format!("- delete {}", source.relative),
+                    ));
+                    targets.push(PreparedOpTarget {
+                        path: source.path,
+                        relative: source.relative,
+                        existed: true,
+                        original_bytes: source.bytes,
+                        original_permissions: Some(source.permissions),
+                        staged_bytes: None,
+                        staged_permissions: None,
+                    });
+                }
+                FileOpKind::Move => {
+                    if op.path.is_some() {
+                        return Err(problem(
+                            "move operation does not accept 'path'; use 'from' and 'to'",
+                        ));
+                    }
+                    let from_raw = op
+                        .from
+                        .as_deref()
+                        .ok_or_else(|| problem("move operation requires 'from'"))?;
+                    let to_raw = op
+                        .to
+                        .as_deref()
+                        .ok_or_else(|| problem("move operation requires 'to'"))?;
+                    let overwrite = op.overwrite.unwrap_or(false);
+
+                    let source = self.prepare_existing_op_file(from_raw, &fences)?;
+                    let dest = self.prepare_move_destination(to_raw, overwrite, &fences)?;
+                    if source.path == dest.path {
+                        return Err(problem(format!(
+                            "{}: source and destination are identical; no files changed",
+                            source.relative
+                        )));
+                    }
+                    if !touched.insert(source.path.clone()) || !touched.insert(dest.path.clone()) {
+                        return Err(problem(
+                            "overlapping path in file_ops batch; no files changed",
+                        ));
+                    }
+
+                    summary_lines.push(format!(
+                        "- move    {} -> {}",
+                        source.relative, dest.relative
+                    ));
+                    ledger_records.push((
+                        source.relative.clone(),
+                        format!("- move out {} -> {}", source.relative, dest.relative),
+                    ));
+                    ledger_records.push((
+                        dest.relative.clone(),
+                        format!("+ move in {} -> {}", source.relative, dest.relative),
+                    ));
+
+                    // Destination receives source's bytes & permissions; source is deleted.
+                    targets.push(PreparedOpTarget {
+                        path: dest.path,
+                        relative: dest.relative,
+                        existed: dest.existed,
+                        original_bytes: dest.original_bytes,
+                        original_permissions: dest.original_permissions,
+                        staged_bytes: Some(source.bytes.clone()),
+                        staged_permissions: Some(source.permissions.clone()),
+                    });
+                    targets.push(PreparedOpTarget {
+                        path: source.path,
+                        relative: source.relative,
+                        existed: true,
+                        original_bytes: source.bytes,
+                        original_permissions: Some(source.permissions),
+                        staged_bytes: None,
+                        staged_permissions: None,
+                    });
+                }
+            }
+        }
+
+        ensure_op_targets_unchanged(&self.sandbox, &targets)?;
+        if cancel.is_cancelled() {
+            return Err(problem("file_ops cancelled; no files changed"));
+        }
+
+        let paths = targets
+            .iter()
+            .map(|target| target.path.clone())
+            .collect::<Vec<_>>();
+        let mut staged_temps: Vec<Option<NamedTempFile>> = Vec::with_capacity(targets.len());
+        for target in &targets {
+            if let Some(bytes) = &target.staged_bytes {
+                if !target.existed {
+                    let parent = target.path.parent().ok_or_else(|| {
+                        problem(format!("missing parent directory for {}", target.relative))
+                    })?;
+                    fs::create_dir_all(parent)?;
+                    if self.sandbox.resolve_for_write(&target.path)? != target.path {
+                        return Err(problem(format!(
+                            "{} parent changed to unsafe path during staging",
+                            target.relative
+                        )));
+                    }
+                }
+                staged_temps.push(Some(stage_bytes(
+                    &target.path,
+                    bytes,
+                    target.staged_permissions.as_ref(),
+                )?));
+            } else {
+                staged_temps.push(None);
+            }
+        }
+
+        ensure_op_targets_unchanged(&self.sandbox, &targets)?;
+        let staged_refs = staged_temps
+            .iter()
+            .map(Option::as_ref)
+            .collect::<Vec<Option<&NamedTempFile>>>();
+        let mut transaction = self.snapshots.begin_file_ops(&paths, &staged_refs)?;
+        let snapshot_id = transaction.id().to_owned();
+        if let Err(error) = ensure_op_targets_unchanged(&self.sandbox, &targets) {
+            return Err(compensate(transaction, 0, error));
+        }
+
+        for (index, (target, temp_opt)) in targets.iter().zip(staged_temps).enumerate() {
+            let write_result = (|| -> ToolResult<()> {
+                if cancel.is_cancelled() {
+                    return Err(problem("file_ops cancelled"));
+                }
+                transaction.before_write(index)?;
+                if !target.matches_current(&self.sandbox)? {
+                    return Err(problem(format!(
+                        "{} changed externally during commit",
+                        target.relative
+                    )));
+                }
+                match temp_opt {
+                    Some(temp) => {
+                        if target.existed {
+                            temp.persist(&target.path).map_err(|error| error.error)?;
+                        } else {
+                            temp.persist_noclobber(&target.path)
+                                .map_err(|error| error.error)?;
+                        }
+                    }
+                    None => {
+                        fs::remove_file(&target.path)?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = write_result {
+                return Err(compensate(transaction, index, error));
+            }
+        }
+
+        let mut ledger = match self.ledger.lock() {
+            Ok(ledger) => ledger,
+            Err(error) => {
+                return Err(compensate(
+                    transaction,
+                    targets.len(),
+                    poisoned(error).into(),
+                ));
+            }
+        };
+        let previous = ledger.data().clone();
+        if let Err(error) = ledger.record_edits(&ledger_records, &snapshot_id) {
+            return Err(compensate(transaction, targets.len(), Box::new(error)));
+        }
+        if let Err(error) = transaction.commit() {
+            if let Err(ledger_error) = ledger.commit(previous) {
+                return Err(compensate(
+                    transaction,
+                    targets.len(),
+                    problem(format!("{error}; ledger recovery failed: {ledger_error}")),
+                ));
+            }
+            return Err(compensate(transaction, targets.len(), Box::new(error)));
+        }
+
+        let body = format!("[SNAPSHOT] {snapshot_id}\n{}\n", summary_lines.join("\n"));
+        let (text, redacted) = self.redactor.redact_counted(TextKind::Source, &body);
+        Ok(ToolText { text, redacted })
+    }
+
+    fn prepare_existing_op_file(
+        &self,
+        raw_path: &str,
+        fences: &[&WriteFence],
+    ) -> ToolResult<ExistingOpFile> {
+        self.reject_extra_read_root_write(raw_path)?;
+        let unrestricted = self.sandbox.is_unrestricted();
+        let raw = Path::new(raw_path);
+        reject_reserved_with_mode(raw, unrestricted)?;
+        reject_symlink_target(self.sandbox.root(), raw)?;
+        let path = self.resolve_path(raw_path)?;
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(problem(format!(
+                "{}: file_ops only supports regular files (directories and symlinks are rejected)",
+                self.relative(&path)
+            )));
+        }
+        if self.redactor.is_sensitive_read(Path::new(raw_path), &path) {
+            return Err(problem(format!(
+                "refusing to modify sensitive file: {}",
+                self.relative(&path)
+            )));
+        }
+        self.check_write_fence(&path, fences)?;
+        if meta.len() > MAX_FILE_BYTES {
+            return Err(problem(format!(
+                "{}: file exceeds 8MiB safety limit; no files changed",
+                self.relative(&path)
+            )));
+        }
+        let bytes = fs::read(&path)?;
+        Ok(ExistingOpFile {
+            relative: self.relative(&path),
+            path,
+            bytes,
+            permissions: meta.permissions(),
+        })
+    }
+
+    fn reject_extra_read_root_write(&self, raw_path: &str) -> ToolResult<()> {
+        if !self.sandbox.is_unrestricted()
+            && let Some(rest) = raw_path.strip_prefix('@')
+        {
+            let alias = rest.split(['/', '\\']).next().unwrap_or("");
+            if self
+                .sandbox
+                .read_roots()
+                .iter()
+                .any(|rr| rr.alias.eq_ignore_ascii_case(alias))
+            {
+                return Err(problem(format!(
+                    "@{alias} is in extra_read_roots (read-only) and cannot be modified"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_move_destination(
+        &self,
+        raw_path: &str,
+        overwrite: bool,
+        fences: &[&WriteFence],
+    ) -> ToolResult<PreparedDest> {
+        self.reject_extra_read_root_write(raw_path)?;
+        let unrestricted = self.sandbox.is_unrestricted();
+        let raw = Path::new(raw_path);
+        reject_reserved_with_mode(raw, unrestricted)?;
+        reject_symlink_target(self.sandbox.root(), raw)?;
+        let path = self.sandbox.resolve_for_write(raw_path)?;
+        if self.confine_writes_to_root && !path.starts_with(self.sandbox.root()) {
+            return Err(problem(
+                "isolated workspace confines writes to the task worktree root",
+            ));
+        }
+        if let Ok(rel) = path.strip_prefix(self.sandbox.root()) {
+            reject_reserved_with_mode(rel, unrestricted)?;
+        } else {
+            reject_external_reserved(&path)?;
+        }
+        if self.redactor.is_sensitive_read(Path::new(raw_path), &path) {
+            return Err(problem(format!(
+                "refusing to write sensitive file: {}",
+                self.relative(&path)
+            )));
+        }
+        self.check_write_fence(&path, fences)?;
+
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(PreparedDest {
+                relative: self.relative(&path),
+                path,
+                existed: false,
+                original_bytes: Vec::new(),
+                original_permissions: None,
+            }),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(problem(format!(
+                        "{}: destination exists and is not a regular file",
+                        self.relative(&path)
+                    )));
+                }
+                if !overwrite {
+                    return Err(problem(format!(
+                        "{}: destination already exists (set overwrite=true to replace)",
+                        self.relative(&path)
+                    )));
+                }
+                if meta.len() > MAX_FILE_BYTES {
+                    return Err(problem(format!(
+                        "{}: destination file exceeds 8MiB safety limit; no files changed",
+                        self.relative(&path)
+                    )));
+                }
+                let original_bytes = fs::read(&path)?;
+                Ok(PreparedDest {
+                    relative: self.relative(&path),
+                    path,
+                    existed: true,
+                    original_bytes,
+                    original_permissions: Some(meta.permissions()),
+                })
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn check_write_fence(&self, path: &Path, fences: &[&WriteFence]) -> ToolResult<()> {
         if self.confine_writes_to_root && path.strip_prefix(self.sandbox.root()).is_err() {
             return Err(problem(
@@ -538,9 +952,121 @@ fn ensure_unchanged(sandbox: &SandboxPath, files: &[PreparedFile]) -> ToolResult
     Ok(())
 }
 
+struct ExistingOpFile {
+    path: PathBuf,
+    relative: String,
+    bytes: Vec<u8>,
+    permissions: Permissions,
+}
+
+struct PreparedDest {
+    path: PathBuf,
+    relative: String,
+    existed: bool,
+    original_bytes: Vec<u8>,
+    original_permissions: Option<Permissions>,
+}
+
+struct PreparedOpTarget {
+    path: PathBuf,
+    relative: String,
+    existed: bool,
+    original_bytes: Vec<u8>,
+    original_permissions: Option<Permissions>,
+    staged_bytes: Option<Vec<u8>>,
+    staged_permissions: Option<Permissions>,
+}
+
+impl PreparedOpTarget {
+    fn matches_current(&self, sandbox: &SandboxPath) -> ToolResult<bool> {
+        if self.existed {
+            Ok(sandbox.resolve_existing_in_root(&self.path)? == self.path
+                && Some(fs::metadata(&self.path)?.permissions()) == self.original_permissions
+                && fs::read(&self.path)? == self.original_bytes)
+        } else {
+            if sandbox.resolve_for_write(&self.path)? != self.path {
+                return Ok(false);
+            }
+            match fs::symlink_metadata(&self.path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+                Ok(_) => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        }
+    }
+}
+
+fn reject_symlink_target(base: &Path, raw: &Path) -> ToolResult<()> {
+    if !raw.is_absolute() {
+        return reject_symlink_components(base, raw);
+    }
+    if let Ok(meta) = fs::symlink_metadata(raw)
+        && meta.file_type().is_symlink()
+    {
+        return Err(problem(format!(
+            "{}: symbolic links are rejected by file_ops",
+            raw.display()
+        )));
+    }
+    Ok(())
+}
+
+fn reject_symlink_components(base: &Path, rel: &Path) -> ToolResult<()> {
+    let mut current = base.to_path_buf();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => {
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(problem(format!(
+                            "{}: symbolic links are rejected by file_ops",
+                            rel.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(problem(format!(
+                    "{}: invalid path component",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_op_targets_unchanged(
+    sandbox: &SandboxPath,
+    targets: &[PreparedOpTarget],
+) -> ToolResult<()> {
+    for target in targets {
+        if !target.matches_current(sandbox)? {
+            return Err(problem(format!(
+                "{} changed externally; no files changed",
+                target.relative
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn stage_text(
     path: &Path,
     text: &str,
+    permissions: Option<&Permissions>,
+) -> io::Result<NamedTempFile> {
+    stage_bytes(path, text.as_bytes(), permissions)
+}
+
+fn stage_bytes(
+    path: &Path,
+    bytes: &[u8],
     permissions: Option<&Permissions>,
 ) -> io::Result<NamedTempFile> {
     let mut temporary = tempfile::Builder::new()
@@ -549,7 +1075,7 @@ fn stage_text(
             path.parent()
                 .ok_or_else(|| io::Error::other("missing file parent"))?,
         )?;
-    temporary.write_all(text.as_bytes())?;
+    temporary.write_all(bytes)?;
     if let Some(permissions) = permissions {
         temporary.as_file().set_permissions(permissions.clone())?;
     }

@@ -39,9 +39,7 @@ async fn interrupted_restore_blocks_mutation_but_allows_explicit_compensation() 
             path: "a.txt".into(),
             old_str: "before".into(),
             new_str: "unexpected".into(),
-            expect: None,
-            expected_sha256: None,
-            create: false,
+            ..Default::default()
         }],
         verify: None,
     };

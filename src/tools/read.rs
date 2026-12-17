@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use globset::GlobBuilder;
 use grep_regex::RegexMatcher;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ignore::overrides::OverrideBuilder;
@@ -12,10 +13,14 @@ use rmcp::model::ContentBlock;
 use tokio_util::sync::CancellationToken;
 
 use super::args::{
-    BatchReadArgs, CodeOutlineArgs, CodeSearchArgs, ReadImageArgs, WorkspaceSnapshotArgs,
+    BatchReadArgs, CodeOutlineArgs, CodeSearchArgs, FindFileType, FindFilesArgs, FindSortBy,
+    ListPresetsArgs, ListSnapshotsArgs, ReadImageArgs, WorkspaceSnapshotArgs,
 };
 use super::helpers::{clip_chars, poisoned, problem, read_lossy, read_text, walk};
-use super::{AgentTools, GitDiffArgs, MAX_FILE_BYTES, TRUNCATED, ToolResult, ToolText};
+use super::{
+    AgentTools, GitBlameArgs, GitDiffArgs, GitLogArgs, GitShowArgs, MAX_FILE_BYTES, TRUNCATED,
+    ToolResult, ToolText,
+};
 use crate::guard::truncate_utf8;
 use crate::redact::{TextKind, text_kind_for_path};
 use crate::sandbox::ReadablePath;
@@ -293,6 +298,7 @@ impl AgentTools {
         let max_files = args.max_files.unwrap_or(40);
         let mut output = String::new();
         let mut count = 0;
+        let mut omitted_empty = 0usize;
         let mut redacted = 0usize;
         for entry in walk(path, &self.sandbox).build() {
             if cancel.is_cancelled() {
@@ -305,13 +311,18 @@ impl AgentTools {
                     continue;
                 }
             };
-            // `dist` is skipped relative to the root that owns the file, so a
-            // read root whose own ancestors contain `dist` is not hidden.
+            let ext = entry.path().extension().and_then(|ext| ext.to_str());
+            let ext_supported = ext.is_some_and(|e| {
+                matches!(e, "rs" | "ts" | "tsx" | "java" | "go" | "py")
+                    && args
+                        .languages
+                        .as_deref()
+                        .filter(|langs| !langs.is_empty())
+                        .is_none_or(|langs| langs.iter().any(|lang| lang.matches_extension(e)))
+            });
+            // `dist` and Python cache dirs are skipped relative to the root that owns the file.
             if !entry.file_type().is_some_and(|kind| kind.is_file())
-                || entry
-                    .path()
-                    .extension()
-                    .is_none_or(|ext| !matches!(ext.to_str(), Some("rs" | "ts" | "tsx")))
+                || !ext_supported
                 || entry.path().to_string_lossy().ends_with(".d.ts")
                 || entry
                     .path()
@@ -319,9 +330,12 @@ impl AgentTools {
                     .unwrap_or(entry.path())
                     .components()
                     .any(|part| {
-                        part.as_os_str()
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case("dist")
+                        let name = part.as_os_str().to_string_lossy();
+                        name.eq_ignore_ascii_case("dist")
+                            || matches!(
+                                name.as_ref(),
+                                "__pycache__" | ".pytest_cache" | ".mypy_cache"
+                            )
                     })
             {
                 continue;
@@ -345,8 +359,8 @@ impl AgentTools {
                 }
             };
             let mut signatures = Vec::new();
-            if safe_path.path.extension().is_some_and(|ext| ext == "rs") {
-                match syn::parse_file(&source) {
+            match safe_path.path.extension().and_then(|e| e.to_str()) {
+                Some("rs") => match syn::parse_file(&source) {
                     Ok(ast) => signatures.extend(
                         crate::symbols::rust_symbols(&ast.items)
                             .into_iter()
@@ -359,12 +373,36 @@ impl AgentTools {
                         ));
                         outline_fallback(&source, &mut signatures);
                     }
+                },
+                Some("ts" | "tsx") => {
+                    signatures = crate::typescript::symbols(&source)
+                        .into_iter()
+                        .map(|item| item.outline(true))
+                        .collect();
                 }
-            } else {
-                signatures = crate::typescript::symbols(&source)
-                    .into_iter()
-                    .map(|item| item.outline(true))
-                    .collect();
+                Some("java") => {
+                    signatures = crate::outline_langs::java_symbols(&source)
+                        .into_iter()
+                        .map(|item| item.outline(true))
+                        .collect();
+                }
+                Some("go") => {
+                    signatures = crate::outline_langs::go_symbols(&source)
+                        .into_iter()
+                        .map(|item| item.outline(true))
+                        .collect();
+                }
+                Some("py") => {
+                    signatures = crate::outline_langs::python_symbols(&source)
+                        .into_iter()
+                        .map(|item| item.outline(true))
+                        .collect();
+                }
+                _ => {}
+            }
+            if signatures.is_empty() {
+                omitted_empty += 1;
+                continue;
             }
             let (line, hits) = self.redactor.redact_counted(
                 TextKind::Source,
@@ -374,8 +412,13 @@ impl AgentTools {
             output.push_str(&line);
             count += 1;
         }
-        if count == 0 && output.is_empty() {
-            output.push_str("(no Rust/TypeScript/TSX files)\n");
+        if omitted_empty > 0 {
+            output.push_str(&format!(
+                "[omitted {omitted_empty} file(s) with no matching declarations]\n"
+            ));
+        }
+        if count == 0 && omitted_empty == 0 && output.is_empty() {
+            output.push_str("(no matching Rust/TypeScript/TSX/Java/Go/Python files)\n");
         }
         let (text, additional) = self.redactor.redact_counted(TextKind::Source, &output);
         Ok(ToolText {
@@ -614,6 +657,94 @@ impl AgentTools {
             }
         }
     }
+
+    pub async fn git_log(&self, args: GitLogArgs, cancel: CancellationToken) -> String {
+        self.git_log_inner(args, cancel).await.text
+    }
+
+    pub(super) async fn git_log_inner(
+        &self,
+        args: GitLogArgs,
+        cancel: CancellationToken,
+    ) -> ToolText {
+        let _operation = self.mutation.lock().await;
+        let max_bytes = args.max_bytes.unwrap_or(self.response_bytes);
+        match crate::git_history::log(
+            &self.sandbox,
+            args,
+            self.response_bytes,
+            &self.redactor,
+            cancel,
+        )
+        .await
+        {
+            Ok((text, redacted)) => ToolText { text, redacted },
+            Err(error) => {
+                let (text, redacted) = self
+                    .redactor
+                    .redact_counted(TextKind::Source, &format!("[ERROR] {error}"));
+                ToolText {
+                    text: truncate_utf8(&text, max_bytes.max(256), TRUNCATED),
+                    redacted,
+                }
+            }
+        }
+    }
+
+    pub async fn git_show(&self, args: GitShowArgs, cancel: CancellationToken) -> String {
+        self.git_show_inner(args, cancel).await.text
+    }
+
+    pub(super) async fn git_show_inner(
+        &self,
+        args: GitShowArgs,
+        cancel: CancellationToken,
+    ) -> ToolText {
+        let _operation = self.mutation.lock().await;
+        let max_bytes = args.max_bytes.unwrap_or(self.response_bytes);
+        match crate::git_history::show(
+            &self.sandbox,
+            args,
+            self.response_bytes,
+            &self.redactor,
+            cancel,
+        )
+        .await
+        {
+            Ok((text, redacted)) => ToolText { text, redacted },
+            Err(error) => {
+                let (text, redacted) = self
+                    .redactor
+                    .redact_counted(TextKind::Source, &format!("[ERROR] {error}"));
+                ToolText {
+                    text: truncate_utf8(&text, max_bytes.max(256), TRUNCATED),
+                    redacted,
+                }
+            }
+        }
+    }
+
+    pub async fn git_blame(&self, args: GitBlameArgs, cancel: CancellationToken) -> String {
+        self.bounded_text(self.git_blame_inner(args, cancel).await)
+            .text
+    }
+
+    pub(super) async fn git_blame_inner(
+        &self,
+        args: GitBlameArgs,
+        cancel: CancellationToken,
+    ) -> ToolResult<ToolText> {
+        let _operation = self.mutation.lock().await;
+        let (text, redacted) = crate::git_history::blame(
+            &self.sandbox,
+            args,
+            self.response_bytes,
+            &self.redactor,
+            cancel,
+        )
+        .await?;
+        Ok(ToolText { text, redacted })
+    }
 }
 
 fn outline_fallback(source: &str, output: &mut Vec<String>) {
@@ -846,6 +977,384 @@ fn parse_image_header(bytes: &[u8]) -> Result<(&'static str, u32, u32), &'static
     Err(
         "only PNG, JPEG, WebP, and GIF images are supported (SVG/HTML/HEIC/BMP/text/unknown binaries are rejected)",
     )
+}
+
+const MAX_FIND_SCAN: usize = 10_000;
+const MAX_FIND_COUNT: usize = 50_000;
+
+fn format_byte_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+struct FindMatch {
+    display: String,
+    is_dir: bool,
+    size: u64,
+    mtime: Option<std::time::SystemTime>,
+}
+
+impl AgentTools {
+    pub fn find_files(&self, args: FindFilesArgs) -> String {
+        self.bounded_text(self.find_files_inner(args, &CancellationToken::new()))
+            .text
+    }
+
+    pub(super) fn find_files_inner(
+        &self,
+        args: FindFilesArgs,
+        cancel: &CancellationToken,
+    ) -> ToolResult<ToolText> {
+        let max_results = args.max_results.unwrap_or(200);
+        if !(1..=5000).contains(&max_results) {
+            return Err(problem("max_results must be between 1 and 5000"));
+        }
+        let glob_raw = args.glob.as_deref().unwrap_or("**/*");
+        if glob_raw.is_empty() || glob_raw.starts_with('!') {
+            return Err(problem("glob must be a nonempty positive glob"));
+        }
+        let matcher = GlobBuilder::new(glob_raw)
+            .literal_separator(true)
+            .case_insensitive(cfg!(any(windows, target_os = "macos")))
+            .backslash_escape(true)
+            .build()?
+            .compile_matcher();
+
+        let file_type = args.file_type.unwrap_or_default();
+        let include_ignored = args.include_ignored.unwrap_or(false);
+        let sort_by = args.sort_by.unwrap_or_default();
+
+        let resolved = self.resolve_read_path(args.subpath.as_deref().unwrap_or("."))?;
+        let base_path = resolved.path.as_path();
+
+        let mut builder = walk(base_path, &self.sandbox);
+        if include_ignored {
+            builder.git_ignore(false).git_exclude(false);
+        }
+        if let Some(depth) = args.max_depth {
+            builder.max_depth(Some(usize::from(depth)));
+        }
+
+        let mut matches = Vec::new();
+        let mut total_matched = 0usize;
+        let mut scan_capped = false;
+        let mut warnings = String::new();
+        let base_is_file = base_path.is_file();
+
+        for entry in builder.build() {
+            if cancel.is_cancelled() {
+                return Err(problem("execution was cancelled"));
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    warnings.push_str(&format!("[walk warning] {error}\n"));
+                    continue;
+                }
+            };
+            if entry.depth() == 0 && !base_is_file {
+                continue;
+            }
+            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+            let is_file = entry.file_type().is_some_and(|kind| kind.is_file());
+            match file_type {
+                FindFileType::File if !is_file => continue,
+                FindFileType::Dir if !is_dir => continue,
+                FindFileType::Any if !is_file && !is_dir => continue,
+                _ => {}
+            }
+            let Some(safe_path) = self.resolve_walk_entry(entry.path(), &mut warnings) else {
+                continue;
+            };
+            if !is_dir && self.redactor.is_sensitive_file(&safe_path.path) {
+                continue;
+            }
+
+            let rel_posix = if base_is_file {
+                entry
+                    .path()
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| safe_path.display_path.clone())
+            } else {
+                entry
+                    .path()
+                    .strip_prefix(base_path)
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| safe_path.display_path.clone())
+            };
+            if rel_posix.is_empty() || !matcher.is_match(&rel_posix) {
+                continue;
+            }
+
+            total_matched += 1;
+            if matches.len() < MAX_FIND_SCAN {
+                let meta = entry.metadata().ok();
+                let size = if is_dir {
+                    0
+                } else {
+                    meta.as_ref().map_or(0, |m| m.len())
+                };
+                let mtime = if sort_by == FindSortBy::Mtime {
+                    meta.and_then(|m| m.modified().ok())
+                } else {
+                    None
+                };
+                matches.push(FindMatch {
+                    display: rel_posix,
+                    is_dir,
+                    size,
+                    mtime,
+                });
+            } else {
+                scan_capped = true;
+                if total_matched >= MAX_FIND_COUNT {
+                    break;
+                }
+            }
+        }
+
+        match sort_by {
+            FindSortBy::Path => matches.sort_by(|a, b| a.display.cmp(&b.display)),
+            FindSortBy::Mtime => matches.sort_by(|a, b| {
+                b.mtime
+                    .cmp(&a.mtime)
+                    .then_with(|| a.display.cmp(&b.display))
+            }),
+        }
+
+        let ignored_label = if include_ignored {
+            "included"
+        } else {
+            "excluded"
+        };
+        let sort_label = match sort_by {
+            FindSortBy::Path => "path",
+            FindSortBy::Mtime => "mtime",
+        };
+        let mut output = format!(
+            "[FIND_FILES] {} (glob: {:?}, ignored: {ignored_label}, sort: {sort_label})\n",
+            resolved.display_path, glob_raw
+        );
+        let mut shown = 0usize;
+        let mut line_truncated = false;
+        let footer_reserve = 256usize;
+        let limit_budget = self.response_bytes.saturating_sub(footer_reserve);
+
+        for item in matches.iter().take(max_results) {
+            let line = if item.is_dir {
+                format!("{}/\n", item.display)
+            } else {
+                format!("{}  ({})\n", item.display, format_byte_size(item.size))
+            };
+            if output.len() + line.len() > limit_budget {
+                line_truncated = true;
+                break;
+            }
+            output.push_str(&line);
+            shown += 1;
+        }
+
+        if shown == 0 && !line_truncated {
+            output.push_str("(no matches)\n");
+        }
+        let plus = if total_matched >= MAX_FIND_COUNT {
+            "+"
+        } else {
+            ""
+        };
+        output.push_str(&format!(
+            "[TOTAL: {shown} shown / {total_matched}{plus} matched]\n"
+        ));
+        if scan_capped {
+            output.push_str(&format!(
+                "[SCAN CAPPED: evaluated first {MAX_FIND_SCAN} matched entries; narrow subpath or glob]\n"
+            ));
+        }
+        if line_truncated {
+            output.push_str(&format!(
+                "[TRUNCATED: output reached {} byte budget; narrow subpath or glob]\n",
+                self.response_bytes
+            ));
+        }
+        if !warnings.is_empty() && output.len() < self.response_bytes {
+            let remaining = self.response_bytes.saturating_sub(output.len());
+            output.push_str(&truncate_utf8(
+                &warnings,
+                remaining,
+                "\n[warnings truncated]",
+            ));
+        }
+
+        let (text, redacted) = self.redactor.redact_counted(TextKind::Source, &output);
+        Ok(ToolText { text, redacted })
+    }
+
+    pub fn list_presets(&self, args: ListPresetsArgs) -> String {
+        self.bounded_text(self.list_presets_inner(args)).text
+    }
+
+    pub(super) fn list_presets_inner(&self, _args: ListPresetsArgs) -> ToolResult<ToolText> {
+        let mut output = String::from("[WORKSPACE CAPABILITIES]\n");
+        output.push_str(&format!("max_response_bytes: {}\n", self.response_bytes));
+        output.push_str(&format!(
+            "max_timeout_ms: {}\n",
+            self.executor.max_timeout_ms()
+        ));
+        output.push_str(&format!("unrestricted_fs: {}\n", self.is_unrestricted()));
+        output.push_str(&format!("allow_shell_exec: {}\n", self.allow_shell_exec));
+        output.push_str(&format!("allow_read_image: {}\n", self.allow_read_image));
+        output.push_str(&format!("enable_delegate: {}\n", self.enable_delegate));
+        output.push_str(&format!(
+            "redaction_enabled: {}\n",
+            self.redactor.is_enabled()
+        ));
+        output.push_str(&format!(
+            "confine_writes_to_root: {}\n",
+            self.confine_writes_to_root
+        ));
+
+        let aliases = self.read_root_aliases();
+        if aliases.is_empty() {
+            output.push_str("extra_read_roots: (none)\n");
+        } else {
+            output.push_str("extra_read_roots:\n");
+            for alias in aliases {
+                output.push_str(&format!("  - {alias} (read-only)\n"));
+            }
+        }
+
+        output.push_str("\n[WRITE_FENCE]\n");
+        let allowed = self.fence.allowed_globs();
+        if allowed.is_empty() {
+            output.push_str("allowed_write_globs: (unrestricted within workspace)\n");
+        } else {
+            output.push_str(&format!("allowed_write_globs: {:?}\n", allowed));
+        }
+        let forbidden = self.fence.forbidden_globs();
+        if forbidden.is_empty() {
+            output.push_str("forbidden_paths: (none)\n");
+        } else {
+            output.push_str(&format!("forbidden_paths: {:?}\n", forbidden));
+        }
+
+        let presets = self.executor.preset_summaries();
+        output.push_str("\n[SCOPED_EXEC PRESETS]\n");
+        if presets.is_empty() {
+            output.push_str("(none)\n");
+        } else {
+            for preset in &presets {
+                let mut cmd_parts = vec![preset.program.clone()];
+                cmd_parts.extend(preset.fixed_args.iter().cloned());
+                let mut details = vec![format!("read_only={}", preset.read_only)];
+                if !preset.default_args.is_empty() {
+                    details.push(format!("default_args={:?}", preset.default_args));
+                }
+                if preset.allow_extra_args {
+                    details.push("allow_extra_args=true".to_owned());
+                } else {
+                    details.push("allow_extra_args=false".to_owned());
+                }
+                if !preset.allowed_subcommands.is_empty() {
+                    details.push(format!(
+                        "allowed_subcommands={:?}",
+                        preset.allowed_subcommands
+                    ));
+                }
+                if let Some(pattern) = &preset.allowed_arg_pattern {
+                    details.push(format!("allowed_arg_pattern={pattern:?}"));
+                }
+                output.push_str(&format!(
+                    "- {}: {:?} ({})\n",
+                    preset.name,
+                    cmd_parts.join(" "),
+                    details.join(", ")
+                ));
+            }
+        }
+
+        let verify_presets = presets
+            .iter()
+            .filter(|preset| preset.read_only)
+            .map(|preset| preset.name.as_str())
+            .collect::<Vec<_>>();
+        output.push_str("\n[SAFE_PATCH VERIFY PRESETS]\n");
+        if verify_presets.is_empty() {
+            output.push_str("(none)\n");
+        } else {
+            for name in verify_presets {
+                output.push_str(&format!("- {name}\n"));
+            }
+        }
+
+        let (text, redacted) = self.redactor.redact_counted(TextKind::Source, &output);
+        Ok(ToolText { text, redacted })
+    }
+
+    pub fn list_snapshots(&self, args: ListSnapshotsArgs) -> String {
+        self.bounded_text(self.list_snapshots_inner(args)).text
+    }
+
+    pub(super) fn list_snapshots_inner(&self, args: ListSnapshotsArgs) -> ToolResult<ToolText> {
+        let limit = args.limit.unwrap_or(20);
+        if !(1..=100).contains(&limit) {
+            return Err(problem("limit must be between 1 and 100"));
+        }
+
+        let mut output = String::new();
+        let pending = self.snapshots.pending_restore_summaries()?;
+        if !pending.is_empty() {
+            output.push_str("[PENDING RESTORE — mutations blocked until resolved]\n");
+            for item in &pending {
+                output.push_str(&format!(
+                    "- snapshot_id={} status={} files={}{}\n",
+                    item.snapshot_id,
+                    item.status,
+                    item.file_count,
+                    item.error
+                        .as_deref()
+                        .map(|err| format!(" error={err}"))
+                        .unwrap_or_default()
+                ));
+            }
+            output.push('\n');
+        }
+
+        let items = self.snapshots.list_snapshots(limit)?;
+        output.push_str("[SNAPSHOTS (newest first)]\n");
+        if items.is_empty() {
+            output.push_str("(no snapshots)\n");
+        } else {
+            for (idx, item) in items.iter().enumerate() {
+                let preview = if item.files_preview.is_empty() {
+                    String::new()
+                } else {
+                    let more = if item.file_count > item.files_preview.len() {
+                        format!(", +{} more", item.file_count - item.files_preview.len())
+                    } else {
+                        String::new()
+                    };
+                    format!(" ({}{})", item.files_preview.join(", "), more)
+                };
+                output.push_str(&format!(
+                    "{}. {}  [{}]  {} file(s){}\n",
+                    idx + 1,
+                    item.snapshot_id,
+                    item.status,
+                    item.file_count,
+                    preview
+                ));
+            }
+        }
+
+        let (text, redacted) = self.redactor.redact_counted(TextKind::Source, &output);
+        Ok(ToolText { text, redacted })
+    }
 }
 
 #[cfg(test)]

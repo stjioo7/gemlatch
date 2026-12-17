@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::exec::AllowlistExecutor;
 pub use crate::git_diff::GitDiffArgs;
+pub use crate::git_history::{GitBlameArgs, GitLogArgs, GitShowArgs};
 use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS};
 use crate::redact::Redactor;
 use crate::sandbox::{ReadRoot, ReadRootSpec, SandboxPath};
@@ -39,10 +40,10 @@ type ToolError = Box<dyn std::error::Error + Send + Sync>;
 type ToolResult<T> = Result<T, ToolError>;
 
 #[cfg(windows)]
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (PowerShell default, cmd optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local multi-language workspace. Start with workspace_snapshot, find_files, list_presets or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff, git_log, git_show and git_blame for read-only repository changes and history. Combine edits into safe_patch (including append=true) with verify='cargo_check' for Rust, or use file_ops for single-file move/delete; list_snapshots and rollback_last inspect and undo snapshotted patches/file_ops, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (PowerShell default, cmd optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
 #[cfg(not(windows))]
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (Linux/Unix: sh default, powershell via pwsh optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local multi-language workspace. Start with workspace_snapshot, find_files, list_presets or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff, git_log, git_show and git_blame for read-only repository changes and history. Combine edits into safe_patch (including append=true) with verify='cargo_check' for Rust, or use file_ops for single-file move/delete; list_snapshots and rollback_last inspect and undo snapshotted patches/file_ops, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (Linux/Unix: sh default, powershell via pwsh optional), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
 pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: worker sessions call get_pending_task and report_task_done. Local host clients may orchestrate with batch_submit, batch_status, batch_wait, and batch_cancel; batch orchestration tools are hidden from Gemini Web origins.";
 
@@ -81,25 +82,37 @@ fn inject_task_id_property(schema: &mut serde_json::Value) {
 }
 
 pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
+    fn inlined_schema<A: JsonSchema>() -> serde_json::Map<String, serde_json::Value> {
+        let mut settings = schemars::generate::SchemaSettings::draft2020_12();
+        settings.inline_subschemas = true;
+        let mut schema = settings
+            .into_generator()
+            .into_root_schema_for::<A>()
+            .to_value();
+        inject_task_id_property(&mut schema);
+        schema
+            .as_object()
+            .expect("argument schema is an object")
+            .clone()
+    }
     fn definition<A: JsonSchema>(
         name: &'static str,
         description: &'static str,
         read_only: bool,
     ) -> Tool {
-        let mut schema = schemars::schema_for!(A).to_value();
-        inject_task_id_property(&mut schema);
-        Tool::new(
-            name,
-            description,
-            schema
-                .as_object()
-                .expect("argument schema is an object")
-                .clone(),
-        )
-        .with_annotations(
+        Tool::new(name, description, inlined_schema::<A>()).with_annotations(
             ToolAnnotations::new()
                 .read_only(read_only)
                 .destructive(!read_only),
+        )
+    }
+    fn readonly_definition<A: JsonSchema>(name: &'static str, description: &'static str) -> Tool {
+        Tool::new(name, description, inlined_schema::<A>()).with_annotations(
+            ToolAnnotations::new()
+                .read_only(true)
+                .destructive(false)
+                .idempotent(true)
+                .open_world(false),
         )
     }
     static DEFINITIONS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
@@ -109,9 +122,21 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                 "Read a bounded workspace tree, scoped git status/diff and recent workspace ledger.",
                 true,
             ),
+            readonly_definition::<FindFilesArgs>(
+                "find_files",
+                "Find files or directories by glob pattern inside the workspace or @extra_read_roots (respects .gitignore by default; always excludes .git and .mcp-trash). Supports depth, entry type, and path/mtime sorting.",
+            ),
+            readonly_definition::<ListPresetsArgs>(
+                "list_presets",
+                "Inspect workspace capabilities, extra_read_roots aliases, write fences, and configured scoped_exec / safe_patch verify presets without exposing host paths.",
+            ),
+            readonly_definition::<ListSnapshotsArgs>(
+                "list_snapshots",
+                "List recorded recovery snapshots in .mcp-trash newest-first along with restore/pending status and changed file previews.",
+            ),
             definition::<CodeOutlineArgs>(
                 "code_outline",
-                "Read Rust (.rs) and TypeScript/TSX top-level types, functions, exported function components and class methods with 1-based source lines; no bodies. Skips .d.ts, dist and node_modules.",
+                "Read Rust (.rs), TypeScript/TSX (.ts/.tsx), Java (.java), Go (.go), and Python (.py) declarations, classes, methods, and functions with 1-based source line ranges; no bodies. Supports optional languages filter; skips .d.ts, dist, node_modules, and __pycache__.",
                 true,
             ),
             definition::<CodeSearchArgs>(
@@ -129,9 +154,26 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                 "Read a unified Git diff filtered by literal workspace-relative paths. staged defaults false; optional base_ref commit, context_lines default 3, max_bytes defaults to configured 96 KiB. Includes truncation file/hunk location and an untracked-file notice; no external diff/textconv.",
                 true,
             ),
+            readonly_definition::<GitLogArgs>(
+                "git_log",
+                "Read bounded commit history (rev_range, author, grep, limit 1..=200, optional include_stat) for the workspace or @extra_read_roots without shell or external diff helpers.",
+            ),
+            readonly_definition::<GitShowArgs>(
+                "git_show",
+                "Inspect a single validated commit (metadata, optional diffstat-only or patch filtered by literal paths) without external diff/textconv.",
+            ),
+            readonly_definition::<GitBlameArgs>(
+                "git_blame",
+                "Read line-level commit attribution (short SHA, date, author, line) for a file range (up to 200 lines per call, defaults to HEAD) inside the workspace or @extra_read_roots.",
+            ),
             definition::<SafePatchArgs>(
                 "safe_patch",
-                "Apply exact-match edits to existing files or create new files with create=true (requires empty old_str, omitted expect, and non-existent target), with a recovery snapshot and unified diff; use verify='cargo_check' after Rust edits. A failed verification keeps edits for rollback_last.",
+                "Apply exact-match edits to existing files, create new files with create=true, or append with append=true (requires empty/omitted old_str, omitted expect, and existing target), with a recovery snapshot and unified diff; use verify='cargo_check' after Rust edits. A failed verification keeps edits for rollback_last.",
+                false,
+            ),
+            definition::<FileOpsArgs>(
+                "file_ops",
+                "Move/rename or delete single regular files inside the workspace (directories and symlinks are rejected; no recursive delete) with full WriteFence checks, sensitive-file protection, and snapshot rollback via rollback_last.",
                 false,
             ),
             definition::<ScopedExecArgs>(
@@ -150,7 +192,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             ),
             definition::<RollbackLastArgs>(
                 "rollback_last",
-                "Restore the most recent recovery snapshot or a specified snapshot_id, restoring modified files' contents and permissions and removing files created by that patch. The previous compiler check becomes stale.",
+                "Restore the most recent recovery snapshot or a specified snapshot_id, restoring modified files' contents and permissions and removing files created by that patch/file_ops. Omitting snapshot_id always targets the newest snapshot idempotently (even if already restored); use list_snapshots to roll back earlier ones. The previous compiler check becomes stale.",
                 false,
             ),
         ]
@@ -847,6 +889,13 @@ async fn dispatch_tool(
                     .await,
             ),
         ),
+        "find_files" => {
+            text_output(core.bounded_text(core.find_files_inner(arguments(args)?, &cancel)))
+        }
+        "list_presets" => text_output(core.bounded_text(core.list_presets_inner(arguments(args)?))),
+        "list_snapshots" => {
+            text_output(core.bounded_text(core.list_snapshots_inner(arguments(args)?)))
+        }
         "code_outline" => {
             text_output(core.bounded_text(core.code_outline_inner(arguments(args)?, &cancel)))
         }
@@ -858,9 +907,17 @@ async fn dispatch_tool(
         }
         "read_image" => ToolOutput::blocks(core.read_image_inner(arguments(args)?, &cancel)),
         "git_diff" => text_output(core.git_diff_inner(arguments(args)?, cancel).await),
+        "git_log" => text_output(core.git_log_inner(arguments(args)?, cancel).await),
+        "git_show" => text_output(core.git_show_inner(arguments(args)?, cancel).await),
+        "git_blame" => {
+            text_output(core.bounded_text(core.git_blame_inner(arguments(args)?, cancel).await))
+        }
         "shell_exec" => ToolOutput::json(core.shell_exec(arguments(args)?, cancel).await),
         "safe_patch" => text_output(
             core.bounded_mutation_text(core.safe_patch_inner(arguments(args)?, cancel).await),
+        ),
+        "file_ops" => text_output(
+            core.bounded_mutation_text(core.file_ops_inner(arguments(args)?, cancel).await),
         ),
         "scoped_exec" => text_output(
             core.bounded_mutation_text(core.scoped_exec_inner(arguments(args)?, cancel).await),
@@ -909,7 +966,7 @@ impl ServerHandler for McpServer {
         let aliases = core.read_root_aliases();
         if !aliases.is_empty() {
             instructions.push_str(&format!(
-                " [extra_read_roots (read-only: read_image, batch_read, code_outline, code_search, workspace_snapshot; never writable): {}]",
+                " [extra_read_roots (read-only: read_image, batch_read, code_outline, code_search, find_files, git_log, git_show, git_blame, workspace_snapshot; never writable): {}]",
                 aliases.join(", ")
             ));
         }

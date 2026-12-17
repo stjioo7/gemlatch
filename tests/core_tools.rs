@@ -55,9 +55,9 @@ fn tool_manifest_is_safe_by_default_eight_tools() {
     let (_temp, tools) = workspace();
     assert!(!tools.allow_shell_exec());
     let definitions = tool_definitions(false);
-    assert_eq!(definitions.len(), 8);
+    assert_eq!(definitions.len(), 15);
     assert!(definitions.iter().all(|tool| tool.name != "shell_exec"));
-    assert_eq!(tool_definitions(true).len(), 9);
+    assert_eq!(tool_definitions(true).len(), 16);
     assert!(
         tool_definitions(true)
             .iter()
@@ -91,7 +91,7 @@ async fn shell_exec_opted_in_via_allowlist_config() {
     fs::write(&allowlist, source).unwrap();
     let tools = AgentTools::new(temp.path(), allowlist).unwrap();
     assert!(tools.allow_shell_exec());
-    assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 9);
+    assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 16);
 }
 
 fn patch(path: &str, old_str: &str, new_str: &str) -> PatchEdit {
@@ -99,20 +99,16 @@ fn patch(path: &str, old_str: &str, new_str: &str) -> PatchEdit {
         path: path.into(),
         old_str: old_str.into(),
         new_str: new_str.into(),
-        expect: None,
-        expected_sha256: None,
-        create: false,
+        ..Default::default()
     }
 }
 
 fn create_patch(path: &str, new_str: &str) -> PatchEdit {
     PatchEdit {
         path: path.into(),
-        old_str: String::new(),
         new_str: new_str.into(),
-        expect: None,
-        expected_sha256: None,
         create: true,
+        ..Default::default()
     }
 }
 
@@ -239,7 +235,7 @@ fn outline_extracts_ast_signatures_lines_nested_items_but_not_bodies() {
     .unwrap();
     let result = tools.code_outline(CodeOutlineArgs {
         subpath: Some("src/good.rs".into()),
-        max_files: None,
+        ..Default::default()
     });
     for expected in [
         "src/good.rs: L1-L6 pub mod nested",
@@ -1226,9 +1222,8 @@ async fn safe_patch_create_rejects_existing_invalid_and_protected_paths() {
                     path: "brand_new.txt".into(),
                     old_str: "non-empty".into(),
                     new_str: "hi\n".into(),
-                    expect: None,
-                    expected_sha256: None,
                     create: true,
+                    ..Default::default()
                 }],
                 verify: None,
             },
@@ -1243,11 +1238,10 @@ async fn safe_patch_create_rejects_existing_invalid_and_protected_paths() {
             SafePatchArgs {
                 edits: vec![PatchEdit {
                     path: "brand_new.txt".into(),
-                    old_str: String::new(),
                     new_str: "hi\n".into(),
                     expect: Some(1),
-                    expected_sha256: None,
                     create: true,
+                    ..Default::default()
                 }],
                 verify: None,
             },
@@ -1326,4 +1320,950 @@ async fn failed_ledger_commit_compensates_created_and_modified_files() {
         fs::read_to_string(temp.path().join("a.rs")).unwrap(),
         "a-old\n"
     );
+}
+
+#[test]
+fn find_files_supports_glob_ignored_mtime_and_security_boundaries() {
+    let temp = Workspace::new();
+    let docs_dir = temp._temp.path().join("docs");
+    fs::create_dir_all(&docs_dir).unwrap();
+    fs::write(docs_dir.join("guide.md"), "# Guide\n").unwrap();
+    let allowlist = allowlist_path(&temp);
+    fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+
+    let tools = AgentTools::new_with_read_options(
+        temp.path(),
+        &allowlist,
+        false,
+        vec![allowlist.clone()],
+        vec![gemlatch::sandbox::ReadRootSpec {
+            alias: Some("docs".into()),
+            path: docs_dir.clone(),
+        }],
+        false,
+    )
+    .unwrap();
+
+    fs::create_dir_all(temp.path().join("src/nested")).unwrap();
+    fs::create_dir_all(temp.path().join("ignored_dir")).unwrap();
+    fs::create_dir_all(temp.path().join(".git")).unwrap();
+    fs::create_dir_all(temp.path().join(".mcp-trash")).unwrap();
+    fs::write(temp.path().join(".gitignore"), "ignored_dir/\n").unwrap();
+    fs::write(temp.path().join("src/a_old.rs"), "fn old() {}\n").unwrap();
+    std::thread::sleep(Duration::from_millis(25));
+    fs::write(temp.path().join("src/nested/z_new.rs"), "fn new() {}\n").unwrap();
+    fs::write(temp.path().join("ignored_dir/hidden.rs"), "fn ign() {}\n").unwrap();
+    fs::write(temp.path().join(".env"), "SECRET=abc\n").unwrap();
+    fs::write(temp.path().join(".git/config"), "git\n").unwrap();
+    fs::write(temp.path().join(".mcp-trash/state.json"), "{}\n").unwrap();
+
+    // Default glob & .gitignore respect, sensitive & reserved exclusions.
+    let rs_out = tools.find_files(FindFilesArgs {
+        glob: Some("**/*.rs".into()),
+        ..Default::default()
+    });
+    assert!(rs_out.contains("src/a_old.rs"), "{rs_out}");
+    assert!(rs_out.contains("src/nested/z_new.rs"), "{rs_out}");
+    assert!(!rs_out.contains("ignored_dir/hidden.rs"), "{rs_out}");
+    assert!(!rs_out.contains(".env"), "{rs_out}");
+
+    // include_ignored = true includes gitignored files, still excludes .git/.mcp-trash/.env.
+    let ignored_out = tools.find_files(FindFilesArgs {
+        glob: Some("**/*".into()),
+        include_ignored: Some(true),
+        ..Default::default()
+    });
+    assert!(
+        ignored_out.contains("ignored_dir/hidden.rs"),
+        "{ignored_out}"
+    );
+    assert!(!ignored_out.contains(".git/config"), "{ignored_out}");
+    assert!(!ignored_out.contains(".mcp-trash"), "{ignored_out}");
+    assert!(!ignored_out.contains(".env"), "{ignored_out}");
+
+    // sort_by = mtime puts z_new.rs before a_old.rs.
+    let mtime_out = tools.find_files(FindFilesArgs {
+        glob: Some("**/*.rs".into()),
+        subpath: Some("src".into()),
+        sort_by: Some(FindSortBy::Mtime),
+        ..Default::default()
+    });
+    let new_pos = mtime_out.find("nested/z_new.rs").unwrap();
+    let old_pos = mtime_out.find("a_old.rs").unwrap();
+    assert!(new_pos < old_pos, "expected newest first:\n{mtime_out}");
+
+    // file_type = dir + max_depth = 1.
+    let dir_out = tools.find_files(FindFilesArgs {
+        file_type: Some(FindFileType::Dir),
+        max_depth: Some(1),
+        ..Default::default()
+    });
+    assert!(dir_out.contains("src/"), "{dir_out}");
+    assert!(!dir_out.contains("nested/"), "{dir_out}");
+
+    // @alias extra_read_root works without leaking raw host path.
+    let alias_out = tools.find_files(FindFilesArgs {
+        subpath: Some("@docs".into()),
+        glob: Some("*.md".into()),
+        ..Default::default()
+    });
+    assert!(alias_out.contains("guide.md"), "{alias_out}");
+    assert!(
+        !alias_out.contains(&docs_dir.to_string_lossy().to_string()),
+        "{alias_out}"
+    );
+
+    // Path traversal and invalid glob rejected.
+    let traversal = tools.find_files(FindFilesArgs {
+        subpath: Some("../".into()),
+        ..Default::default()
+    });
+    assert!(traversal.starts_with("[ERROR]"), "{traversal}");
+    let bad_glob = tools.find_files(FindFilesArgs {
+        glob: Some("!*.rs".into()),
+        ..Default::default()
+    });
+    assert!(bad_glob.starts_with("[ERROR]"), "{bad_glob}");
+}
+
+#[test]
+fn list_presets_reports_capabilities_fences_and_presets_without_host_paths() {
+    let temp = Workspace::new();
+    let docs_dir = temp._temp.path().join("private_docs");
+    fs::create_dir_all(&docs_dir).unwrap();
+    let allowlist = allowlist_path(&temp);
+    let config = include_str!("../allowlist.toml")
+        .replace(
+            "allowed_write_globs = []",
+            "allowed_write_globs = [\"src/**\"]",
+        )
+        .replace(
+            "forbidden_paths = []",
+            "forbidden_paths = [\"src/secret/**\"]",
+        );
+    fs::write(&allowlist, config).unwrap();
+
+    let tools = AgentTools::new_with_read_options(
+        temp.path(),
+        &allowlist,
+        false,
+        vec![allowlist.clone()],
+        vec![gemlatch::sandbox::ReadRootSpec {
+            alias: Some("docs".into()),
+            path: docs_dir.clone(),
+        }],
+        false,
+    )
+    .unwrap();
+
+    let out = tools.list_presets(ListPresetsArgs::default());
+    assert!(out.contains("[WORKSPACE CAPABILITIES]"), "{out}");
+    assert!(out.contains("- @docs (read-only)"), "{out}");
+    assert!(
+        !out.contains(&docs_dir.to_string_lossy().to_string()),
+        "list_presets leaked host path: {out}"
+    );
+    assert!(out.contains("src/**"), "{out}");
+    assert!(out.contains("src/secret/**"), "{out}");
+    assert!(out.contains("- cargo_check:"), "{out}");
+    assert!(out.contains("- cargo_test:"), "{out}");
+    assert!(out.contains("- git_readonly:"), "{out}");
+    let git_line = out
+        .lines()
+        .find(|line| line.starts_with("- git_readonly:"))
+        .unwrap();
+    assert!(git_line.contains("allow_extra_args=true"), "{git_line}");
+    let check_line = out
+        .lines()
+        .find(|line| line.starts_with("- cargo_check:"))
+        .unwrap();
+    assert!(
+        check_line.contains("allow_extra_args=false"),
+        "{check_line}"
+    );
+
+    let (_, verify_section) = out.split_once("[SAFE_PATCH VERIFY PRESETS]").unwrap();
+    assert!(verify_section.contains("- cargo_check"), "{verify_section}");
+    assert!(
+        verify_section.contains("- git_readonly"),
+        "{verify_section}"
+    );
+    assert!(!verify_section.contains("cargo_test"), "{verify_section}");
+}
+
+#[tokio::test]
+async fn safe_patch_append_and_list_snapshots_round_trip() {
+    let temp = Workspace::new();
+    let allowlist = allowlist_path(&temp);
+    let config = include_str!("../allowlist.toml")
+        .replace("forbidden_paths = []", "forbidden_paths = [\"locked.md\"]");
+    fs::write(&allowlist, config).unwrap();
+    let tools = AgentTools::new(temp.path(), &allowlist).unwrap();
+
+    let empty_snaps = tools.list_snapshots(ListSnapshotsArgs::default());
+    assert!(empty_snaps.contains("(no snapshots)"), "{empty_snaps}");
+
+    fs::write(temp.path().join("notes.md"), "# Title").unwrap();
+    fs::write(temp.path().join("raw.txt"), "abc").unwrap();
+    fs::write(temp.path().join("empty.txt"), "").unwrap();
+    fs::write(temp.path().join("locked.md"), "locked").unwrap();
+
+    // Validation failures leave files unchanged.
+    for bad in [
+        PatchEdit {
+            path: "notes.md".into(),
+            new_str: "x".into(),
+            create: true,
+            append: true,
+            ..Default::default()
+        },
+        PatchEdit {
+            path: "notes.md".into(),
+            old_str: "Title".into(),
+            new_str: "x".into(),
+            append: true,
+            ..Default::default()
+        },
+        PatchEdit {
+            path: "notes.md".into(),
+            new_str: "x".into(),
+            expect: Some(1),
+            append: true,
+            ..Default::default()
+        },
+        PatchEdit {
+            path: "missing.md".into(),
+            new_str: "x".into(),
+            append: true,
+            ..Default::default()
+        },
+        PatchEdit {
+            path: "locked.md".into(),
+            new_str: "x".into(),
+            append: true,
+            ..Default::default()
+        },
+        PatchEdit {
+            path: "notes.md".into(),
+            new_str: "[REDACTED]".into(),
+            append: true,
+            ..Default::default()
+        },
+    ] {
+        let err = tools
+            .safe_patch(
+                SafePatchArgs {
+                    edits: vec![bad],
+                    verify: None,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(err.starts_with("[ERROR]"), "{err}");
+    }
+
+    // Successful append across ensure_newline=true (default), false, and empty file.
+    let res = tools
+        .safe_patch(
+            SafePatchArgs {
+                edits: vec![
+                    PatchEdit {
+                        path: "notes.md".into(),
+                        new_str: "line1\n".into(),
+                        append: true,
+                        ..Default::default()
+                    },
+                    PatchEdit {
+                        path: "raw.txt".into(),
+                        new_str: "def".into(),
+                        append: true,
+                        ensure_newline: Some(false),
+                        ..Default::default()
+                    },
+                    PatchEdit {
+                        path: "empty.txt".into(),
+                        new_str: "first\n".into(),
+                        append: true,
+                        ..Default::default()
+                    },
+                ],
+                verify: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(res.starts_with("[SNAPSHOT]"), "{res}");
+    assert_eq!(
+        fs::read_to_string(temp.path().join("notes.md")).unwrap(),
+        "# Title\nline1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("raw.txt")).unwrap(),
+        "abcdef"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("empty.txt")).unwrap(),
+        "first\n"
+    );
+
+    let listed = tools.list_snapshots(ListSnapshotsArgs::default());
+    assert!(listed.contains("[ready]"), "{listed}");
+    assert!(listed.contains("3 file(s)"), "{listed}");
+    assert!(listed.contains("notes.md"), "{listed}");
+
+    let rolled = tools.rollback_last(RollbackLastArgs::default()).await;
+    assert!(rolled.contains("[RESTORED]"), "{rolled}");
+    assert_eq!(
+        fs::read_to_string(temp.path().join("notes.md")).unwrap(),
+        "# Title"
+    );
+
+    let after_rollback = tools.list_snapshots(ListSnapshotsArgs::default());
+    assert!(after_rollback.contains("[restored]"), "{after_rollback}");
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Alice Test")
+        .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+        .env("GIT_COMMITTER_NAME", "Alice Test")
+        .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[tokio::test]
+async fn git_history_tools_enforce_security_redaction_and_bounds() {
+    let temp = Workspace::new();
+    let review_dir = temp._temp.path().join("review_repo");
+    fs::create_dir_all(&review_dir).unwrap();
+    let allowlist = allowlist_path(&temp);
+    fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+
+    let tools = AgentTools::new_with_read_options(
+        temp.path(),
+        &allowlist,
+        false,
+        vec![allowlist.clone()],
+        vec![gemlatch::sandbox::ReadRootSpec {
+            alias: Some("review".into()),
+            path: review_dir.clone(),
+        }],
+        false,
+    )
+    .unwrap();
+
+    // Workspace git repo with unborn HEAD first.
+    run_git(temp.path(), &["init", "-q"]);
+    let empty_log = tools
+        .git_log(GitLogArgs::default(), CancellationToken::new())
+        .await;
+    assert!(empty_log.contains("no commits yet"), "{empty_log}");
+
+    fs::create_dir_all(temp.path().join("src")).unwrap();
+    fs::write(
+        temp.path().join("src/app.rs"),
+        "fn first() {}\nfn second() {}\n",
+    )
+    .unwrap();
+    run_git(temp.path(), &["add", "src/app.rs"]);
+    run_git(temp.path(), &["commit", "-q", "-m", "feat: initial app"]);
+    let c1 = run_git(temp.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+
+    // Commit 2 touches src/app.rs (with secret pattern) and .env (sensitive file).
+    let fake_token = format!("{}{}", "ghp_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    fs::write(
+        temp.path().join("src/app.rs"),
+        format!("fn first() {{}}\nfn second() {{ let k = \"{fake_token}\"; }}\nfn third() {{}}\n"),
+    )
+    .unwrap();
+    fs::write(temp.path().join(".env"), "DB_PASS=supersecret\n").unwrap();
+    run_git(temp.path(), &["add", "src/app.rs", ".env"]);
+    run_git(
+        temp.path(),
+        &["commit", "-q", "-m", "fix: add third function"],
+    );
+    let c2 = run_git(temp.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+
+    // External @review git repo.
+    run_git(&review_dir, &["init", "-q"]);
+    fs::write(review_dir.join("lib.rs"), "pub fn ext() -> u8 { 1 }\n").unwrap();
+    run_git(&review_dir, &["add", "lib.rs"]);
+    run_git(&review_dir, &["commit", "-q", "-m", "review init"]);
+
+    let cancel = CancellationToken::new();
+
+    // git_log basic, rev_range, grep, include_stat.
+    let log_out = tools
+        .git_log(
+            GitLogArgs {
+                rev_range: Some(format!("{c1}..{c2}")),
+                grep: Some("third".into()),
+                include_stat: Some(true),
+                ..Default::default()
+            },
+            cancel.clone(),
+        )
+        .await;
+    assert!(log_out.contains("fix: add third function"), "{log_out}");
+    assert!(!log_out.contains("feat: initial app"), "{log_out}");
+    assert!(log_out.contains("src/app.rs"), "{log_out}");
+
+    // git_show hides .env diff and redacts secrets in source diff.
+    let show_out = tools
+        .git_show(
+            GitShowArgs {
+                commit: c2.clone(),
+                paths: None,
+                subpath: None,
+                stat_only: None,
+                context_lines: None,
+                max_bytes: None,
+            },
+            cancel.clone(),
+        )
+        .await;
+    assert!(show_out.contains("fix: add third function"), "{show_out}");
+    assert!(
+        show_out.contains("[sensitive file diff omitted]"),
+        "{show_out}"
+    );
+    assert!(!show_out.contains("DB_PASS=supersecret"), "{show_out}");
+    assert!(!show_out.contains(&fake_token), "{show_out}");
+    assert!(show_out.contains("[REDACTED"), "{show_out}");
+
+    // git_show stat_only=true omits diff hunks.
+    let stat_out = tools
+        .git_show(
+            GitShowArgs {
+                commit: "HEAD".into(),
+                paths: Some(vec!["src/app.rs".into()]),
+                subpath: None,
+                stat_only: Some(true),
+                context_lines: None,
+                max_bytes: None,
+            },
+            cancel.clone(),
+        )
+        .await;
+    assert!(!stat_out.contains("@@ "), "{stat_out}");
+    assert!(stat_out.contains("src/app.rs"), "{stat_out}");
+
+    // git_blame formats short SHA, date, author, L<num>, and redacts secrets.
+    let blame_out = tools
+        .git_blame(
+            GitBlameArgs {
+                path: "src/app.rs".into(),
+                start_line: 1,
+                end_line: 3,
+                rev: None,
+            },
+            cancel.clone(),
+        )
+        .await;
+    assert!(
+        blame_out.contains("Alice Test L1: fn first() {}"),
+        "{blame_out}"
+    );
+    assert!(blame_out.contains("Alice Test L2:"), "{blame_out}");
+    assert!(!blame_out.contains(&fake_token), "{blame_out}");
+    assert!(blame_out.contains("[REDACTED"), "{blame_out}");
+
+    // @review extra_read_root works for git_log and git_blame without leaking host path.
+    let ext_log = tools
+        .git_log(
+            GitLogArgs {
+                subpath: Some("@review".into()),
+                ..Default::default()
+            },
+            cancel.clone(),
+        )
+        .await;
+    assert!(ext_log.contains("review init"), "{ext_log}");
+    assert!(
+        !ext_log.contains(&review_dir.to_string_lossy().to_string()),
+        "{ext_log}"
+    );
+    let ext_blame = tools
+        .git_blame(
+            GitBlameArgs {
+                path: "@review/lib.rs".into(),
+                start_line: 1,
+                end_line: 1,
+                rev: None,
+            },
+            cancel.clone(),
+        )
+        .await;
+    assert!(
+        ext_blame.contains("Alice Test L1: pub fn ext()"),
+        "{ext_blame}"
+    );
+    assert!(
+        !ext_blame.contains(&review_dir.to_string_lossy().to_string()),
+        "{ext_blame}"
+    );
+
+    // Flag injection, traversal, sensitive files, and invalid blame ranges rejected.
+    for bad_ref in ["-n", "--exec=whoami", "$(whoami)", "bad ref"] {
+        let log_err = tools
+            .git_log(
+                GitLogArgs {
+                    rev_range: Some(bad_ref.into()),
+                    ..Default::default()
+                },
+                cancel.clone(),
+            )
+            .await;
+        assert!(log_err.starts_with("[ERROR]"), "{bad_ref}: {log_err}");
+        let show_err = tools
+            .git_show(
+                GitShowArgs {
+                    commit: bad_ref.into(),
+                    paths: None,
+                    subpath: None,
+                    stat_only: None,
+                    context_lines: None,
+                    max_bytes: None,
+                },
+                cancel.clone(),
+            )
+            .await;
+        assert!(show_err.starts_with("[ERROR]"), "{bad_ref}: {show_err}");
+    }
+
+    for (path, start, end) in [
+        (".env", 1, 1),
+        ("../escape.rs", 1, 1),
+        ("src/app.rs", 0, 1),
+        ("src/app.rs", 5, 3),
+        ("src/app.rs", 1, 201),
+    ] {
+        let blame_err = tools
+            .git_blame(
+                GitBlameArgs {
+                    path: path.into(),
+                    start_line: start,
+                    end_line: end,
+                    rev: None,
+                },
+                cancel.clone(),
+            )
+            .await;
+        assert!(
+            blame_err.starts_with("[ERROR]"),
+            "{path} {start}..{end}: {blame_err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn minimalist_file_ops_move_delete_guards_and_rollback() {
+    let temp = Workspace::new();
+    let docs_dir = temp._temp.path().join("docs");
+    fs::create_dir_all(&docs_dir).unwrap();
+    fs::write(docs_dir.join("ref.md"), "ref\n").unwrap();
+    let allowlist = allowlist_path(&temp);
+    let config = include_str!("../allowlist.toml").replace(
+        "forbidden_paths = []",
+        "forbidden_paths = [\"protected/**\"]",
+    );
+    fs::write(&allowlist, config).unwrap();
+
+    let tools = AgentTools::new_with_read_options(
+        temp.path(),
+        &allowlist,
+        false,
+        vec![allowlist.clone()],
+        vec![gemlatch::sandbox::ReadRootSpec {
+            alias: Some("docs".into()),
+            path: docs_dir,
+        }],
+        false,
+    )
+    .unwrap();
+
+    fs::create_dir_all(temp.path().join("src")).unwrap();
+    fs::create_dir_all(temp.path().join("protected")).unwrap();
+    fs::write(temp.path().join("src/old.rs"), "pub fn old() {}\n").unwrap();
+    fs::write(temp.path().join("src/unused.bin"), [0u8, 1, 2, 255]).unwrap();
+    fs::write(temp.path().join("src/existing.rs"), "original dest\n").unwrap();
+    fs::write(temp.path().join("protected/keep.rs"), "keep\n").unwrap();
+    fs::write(temp.path().join(".env"), "SECRET=123\n").unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        temp.path().join("src/old.rs"),
+        temp.path().join("src/link.rs"),
+    )
+    .unwrap();
+
+    let cancel = CancellationToken::new();
+
+    // Reject directory ops, symlink ops, write fence, sensitive files, traversal, @alias, overwrite=false, overlaps.
+    let mut bad_batches: Vec<Vec<FileOp>> = vec![
+        vec![FileOp {
+            op: FileOpKind::Delete,
+            from: None,
+            to: None,
+            overwrite: None,
+            path: Some("src".into()),
+        }],
+        vec![FileOp {
+            op: FileOpKind::Move,
+            from: Some("src".into()),
+            to: Some("src_moved".into()),
+            overwrite: None,
+            path: None,
+        }],
+        vec![FileOp {
+            op: FileOpKind::Delete,
+            from: None,
+            to: None,
+            overwrite: None,
+            path: Some("protected/keep.rs".into()),
+        }],
+        vec![FileOp {
+            op: FileOpKind::Move,
+            from: Some("src/old.rs".into()),
+            to: Some("protected/moved.rs".into()),
+            overwrite: None,
+            path: None,
+        }],
+        vec![FileOp {
+            op: FileOpKind::Move,
+            from: Some(".env".into()),
+            to: Some("src/leaked.txt".into()),
+            overwrite: None,
+            path: None,
+        }],
+        vec![FileOp {
+            op: FileOpKind::Delete,
+            from: None,
+            to: None,
+            overwrite: None,
+            path: Some("@docs/ref.md".into()),
+        }],
+        vec![FileOp {
+            op: FileOpKind::Delete,
+            from: None,
+            to: None,
+            overwrite: None,
+            path: Some("../outside.txt".into()),
+        }],
+        vec![FileOp {
+            op: FileOpKind::Move,
+            from: Some("src/old.rs".into()),
+            to: Some("src/existing.rs".into()),
+            overwrite: Some(false),
+            path: None,
+        }],
+        vec![
+            FileOp {
+                op: FileOpKind::Move,
+                from: Some("src/old.rs".into()),
+                to: Some("src/step1.rs".into()),
+                overwrite: None,
+                path: None,
+            },
+            FileOp {
+                op: FileOpKind::Delete,
+                from: None,
+                to: None,
+                overwrite: None,
+                path: Some("src/step1.rs".into()),
+            },
+        ],
+    ];
+    #[cfg(unix)]
+    bad_batches.push(vec![FileOp {
+        op: FileOpKind::Delete,
+        from: None,
+        to: None,
+        overwrite: None,
+        path: Some("src/link.rs".into()),
+    }]);
+
+    for ops in bad_batches {
+        let err = tools.file_ops(FileOpsArgs { ops }, cancel.clone()).await;
+        assert!(err.starts_with("[ERROR]"), "{err}");
+    }
+    let readonly_err = tools
+        .file_ops(
+            FileOpsArgs {
+                ops: vec![FileOp {
+                    op: FileOpKind::Delete,
+                    from: None,
+                    to: None,
+                    overwrite: None,
+                    path: Some("@docs/ref.md".into()),
+                }],
+            },
+            cancel.clone(),
+        )
+        .await;
+    assert!(
+        readonly_err.contains("extra_read_roots (read-only)"),
+        "{readonly_err}"
+    );
+    assert!(temp.path().join("src/old.rs").exists());
+    assert!(temp.path().join("protected/keep.rs").exists());
+    assert!(temp.path().join(".env").exists());
+
+    // Batch 1: move old.rs -> domain/new.rs (creates parent dir) + delete unused.bin.
+    let res1 = tools
+        .file_ops(
+            FileOpsArgs {
+                ops: vec![
+                    FileOp {
+                        op: FileOpKind::Move,
+                        from: Some("src/old.rs".into()),
+                        to: Some("src/domain/new.rs".into()),
+                        overwrite: None,
+                        path: None,
+                    },
+                    FileOp {
+                        op: FileOpKind::Delete,
+                        from: None,
+                        to: None,
+                        overwrite: None,
+                        path: Some("src/unused.bin".into()),
+                    },
+                ],
+            },
+            cancel.clone(),
+        )
+        .await;
+    assert!(res1.starts_with("[SNAPSHOT]"), "{res1}");
+    assert!(!temp.path().join("src/old.rs").exists());
+    assert!(!temp.path().join("src/unused.bin").exists());
+    assert_eq!(
+        fs::read_to_string(temp.path().join("src/domain/new.rs")).unwrap(),
+        "pub fn old() {}\n"
+    );
+
+    // Rollback Batch 1 restores old.rs, unused.bin (exact binary bytes), and deletes domain/new.rs.
+    let rb1 = tools.rollback_last(RollbackLastArgs::default()).await;
+    assert!(rb1.contains("[RESTORED]"), "{rb1}");
+    assert_eq!(
+        fs::read_to_string(temp.path().join("src/old.rs")).unwrap(),
+        "pub fn old() {}\n"
+    );
+    assert_eq!(
+        fs::read(temp.path().join("src/unused.bin")).unwrap(),
+        vec![0u8, 1, 2, 255]
+    );
+    assert!(!temp.path().join("src/domain/new.rs").exists());
+
+    // Batch 2: move with overwrite=true replaces existing.rs, and rollback restores both files!
+    let res2 = tools
+        .file_ops(
+            FileOpsArgs {
+                ops: vec![FileOp {
+                    op: FileOpKind::Move,
+                    from: Some("src/old.rs".into()),
+                    to: Some("src/existing.rs".into()),
+                    overwrite: Some(true),
+                    path: None,
+                }],
+            },
+            cancel,
+        )
+        .await;
+    assert!(res2.starts_with("[SNAPSHOT]"), "{res2}");
+    assert!(!temp.path().join("src/old.rs").exists());
+    assert_eq!(
+        fs::read_to_string(temp.path().join("src/existing.rs")).unwrap(),
+        "pub fn old() {}\n"
+    );
+
+    let rb2 = tools.rollback_last(RollbackLastArgs::default()).await;
+    assert!(rb2.contains("[RESTORED]"), "{rb2}");
+    assert_eq!(
+        fs::read_to_string(temp.path().join("src/old.rs")).unwrap(),
+        "pub fn old() {}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("src/existing.rs")).unwrap(),
+        "original dest\n"
+    );
+}
+
+#[test]
+fn code_outline_supports_java_go_python_and_language_filter() {
+    let (temp, tools) = workspace();
+    fs::create_dir_all(temp.path().join("src")).unwrap();
+    fs::create_dir_all(temp.path().join("__pycache__")).unwrap();
+
+    fs::write(temp.path().join("src/main.rs"), "pub fn rs_fn() {}\n").unwrap();
+    fs::write(
+        temp.path().join("src/OrderService.java"),
+        concat!(
+            "package com.example;\n",
+            "import java.util.List;\n",
+            "\n",
+            "@Service\n",
+            "public class OrderService extends BaseService {\n",
+            "    private final int secretField = 42;\n",
+            "    public OrderService(int count) {\n",
+            "        int bodyVar = count;\n",
+            "    }\n",
+            "    @Override\n",
+            "    public <T> List<T> listOrders(String userId) throws Exception {\n",
+            "        return List.of();\n",
+            "    }\n",
+            "    public enum Status {\n",
+            "        OPEN, CLOSED;\n",
+            "        public boolean isFinal() { return this == CLOSED; }\n",
+            "    }\n",
+            "    public record Summary(String id, int total) {}\n",
+            "}\n",
+            "interface OrderPort {\n",
+            "    void publish(String id);\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        temp.path().join("src/server.go"),
+        concat!(
+            "package server\n",
+            "import \"context\"\n",
+            "type (\n",
+            "    Config struct {\n",
+            "        Addr string `json:\"{ignored}\"`\n",
+            "    }\n",
+            "    Handler interface {\n",
+            "        Handle(ctx context.Context) error\n",
+            "    }\n",
+            "    UserID string\n",
+            ")\n",
+            "type Server[T any] struct {\n",
+            "    cfg Config\n",
+            "}\n",
+            "func (s *Server[T]) Start(ctx context.Context) error {\n",
+            "    localVar := 1\n",
+            "    return nil\n",
+            "}\n",
+            "func helper(x int) int {\n",
+            "    return x + 1\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        temp.path().join("src/worker.py"),
+        concat!(
+            "\"\"\"Module docstring\n",
+            "def not_a_real_func(): pass\n",
+            "\"\"\"\n",
+            "\n",
+            "@dataclass\n",
+            "class JobRunner:\n",
+            "    @classmethod\n",
+            "    async def run(\n",
+            "        cls,\n",
+            "        job_id: str,\n",
+            "    ) -> bool:\n",
+            "        def inner_helper():\n",
+            "            return True\n",
+            "        return inner_helper()\n",
+            "\n",
+            "def _private_setup() -> None:\n",
+            "    x = 1\n",
+        ),
+    )
+    .unwrap();
+
+    // Empty-declaration / export-only files should not consume max_files quota.
+    fs::write(
+        temp.path().join("src/__init__.py"),
+        "from .worker import JobRunner\n__all__ = [\"JobRunner\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("src/consts.go"),
+        "package server\n\nconst Version = \"1.0.0\"\n",
+    )
+    .unwrap();
+
+    // Cached bytecode/helper should be skipped.
+    fs::write(
+        temp.path().join("__pycache__/cached.py"),
+        "def cached(): pass\n",
+    )
+    .unwrap();
+
+    let all_out = tools.code_outline(CodeOutlineArgs {
+        max_files: Some(4),
+        ..Default::default()
+    });
+    for expected in [
+        "src/main.rs: L1 pub fn rs_fn",
+        "src/OrderService.java:",
+        "L4-L19 public class OrderService extends BaseService",
+        "L7-L9 public OrderService(int count)",
+        "L10-L13 public <T> List<T> listOrders(String userId) throws Exception",
+        "L14-L17 public enum Status",
+        "L16 public boolean isFinal()",
+        "L18 public record Summary(String id, int total)",
+        "L20-L22 interface OrderPort",
+        "L21 void publish(String id)",
+        "src/server.go:",
+        "L4-L6 type Config struct",
+        "L7-L9 type Handler interface",
+        "L10 type UserID string",
+        "L12-L14 type Server[T any] struct",
+        "L15-L18 func (s *Server[T]) Start(ctx context.Context) error",
+        "L19-L21 func helper(x int) int",
+        "src/worker.py:",
+        "L5-L14 class JobRunner",
+        "L7-L14 async def run(cls, job_id: str,) -> bool",
+        "L16-L17 def _private_setup() -> None",
+        "[omitted 2 file(s) with no matching declarations]",
+    ] {
+        assert!(all_out.contains(expected), "missing {expected}:\n{all_out}");
+    }
+    for forbidden in [
+        "secretField",
+        "bodyVar",
+        "localVar",
+        "not_a_real_func",
+        "inner_helper",
+        "__pycache__",
+        "cached",
+        "__init__.py",
+        "consts.go",
+        "[files folded;",
+    ] {
+        assert!(
+            !all_out.contains(forbidden),
+            "unexpected {forbidden} leaked:\n{all_out}"
+        );
+    }
+
+    // Filter languages = [java, python]
+    let filtered = tools.code_outline(CodeOutlineArgs {
+        languages: Some(vec![OutlineLanguage::Java, OutlineLanguage::Python]),
+        ..Default::default()
+    });
+    assert!(filtered.contains("OrderService.java"), "{filtered}");
+    assert!(filtered.contains("worker.py"), "{filtered}");
+    assert!(!filtered.contains("server.go"), "{filtered}");
+    assert!(!filtered.contains("main.rs"), "{filtered}");
 }

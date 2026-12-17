@@ -64,6 +64,15 @@ struct SnapshotEntry {
     sha256: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotListItem {
+    pub snapshot_id: String,
+    pub status: String,
+    pub pending: bool,
+    pub file_count: usize,
+    pub files_preview: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RestoreReport {
     pub snapshot_id: String,
@@ -332,6 +341,26 @@ impl SnapshotManager {
         files: &[PathBuf],
         staged: &[NamedTempFile],
     ) -> Result<PatchTransaction<'_>, SnapshotError> {
+        let refs = staged.iter().map(Some).collect::<Vec<_>>();
+        self.begin_entries(files, &refs)
+    }
+
+    pub(crate) fn begin_file_ops(
+        &self,
+        files: &[PathBuf],
+        staged: &[Option<&NamedTempFile>],
+    ) -> Result<PatchTransaction<'_>, SnapshotError> {
+        self.begin_entries(files, staged)
+    }
+
+    fn begin_entries(
+        &self,
+        files: &[PathBuf],
+        staged: &[Option<&NamedTempFile>],
+    ) -> Result<PatchTransaction<'_>, SnapshotError> {
+        if files.len() != staged.len() {
+            return Err(io::Error::other("snapshot staging length mismatch").into());
+        }
         let trash = self.trash_root(true)?;
         let lock = self.operation_lock(&trash)?;
         let (snapshot_id, manifest) = self.capture(&trash, files, PREPARED)?;
@@ -344,13 +373,19 @@ impl SnapshotManager {
             } else {
                 None
             };
-            let staged = temporary.path().to_path_buf();
+            let (desired, staged_path) = match temporary {
+                Some(temp) => {
+                    let p = temp.path().to_path_buf();
+                    (file_state(&p)?, Some(p))
+                }
+                None => (None, None),
+            };
             entries.push(RestoreEntry {
                 source,
                 before,
-                desired: file_state(&staged)?,
+                desired,
                 attempted: false,
-                staged: Some(staged),
+                staged: staged_path,
                 result: RestoreFileResult {
                     path,
                     state: "prepared".into(),
@@ -534,6 +569,100 @@ impl SnapshotManager {
             return Err(SnapshotError::PendingRestore(journal.snapshot_id.clone()));
         }
         Ok(())
+    }
+
+    /// Lists recorded snapshots newest-first from `.mcp-trash` without
+    /// mutating workspace or snapshot state.
+    pub fn list_snapshots(&self, limit: usize) -> Result<Vec<SnapshotListItem>, SnapshotError> {
+        let trash = self.trash_root(false)?;
+        if !trash.exists() {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&trash)? {
+            let entry = entry?;
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if valid_snapshot_id(&id) && entry.file_type()?.is_dir() {
+                ids.push(id);
+            }
+        }
+        ids.sort_by(|a, b| b.cmp(a));
+        let mut items = Vec::with_capacity(ids.len().min(limit));
+        for id in ids.into_iter().take(limit) {
+            let dir = match self.snapshot_dir(&trash, &id) {
+                Ok(dir) => dir,
+                Err(_) => continue,
+            };
+            let has_manifest = dir.join(MANIFEST_FILE).try_exists()?;
+            let mut file_count = 0usize;
+            let mut files_preview = Vec::new();
+            let mut status = if has_manifest {
+                "ready".to_owned()
+            } else {
+                "incomplete_patch".to_owned()
+            };
+            let mut pending = false;
+
+            if has_manifest {
+                let manifest_path = dir.join(MANIFEST_FILE);
+                match self.reject_symlink_leaf(&manifest_path).and_then(|()| {
+                    let bytes = read_bounded(&manifest_path, MAX_MANIFEST_BYTES)?;
+                    Ok(serde_json::from_slice::<SnapshotManifest>(&bytes)?)
+                }) {
+                    Ok(manifest) => {
+                        file_count = manifest.files.len();
+                        for entry in manifest.files.iter().take(5) {
+                            let label = entry
+                                .original_relative_path
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            if entry.existed {
+                                files_preview.push(label);
+                            } else {
+                                files_preview.push(format!("{label} (created)"));
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        status = "corrupt_manifest".to_owned();
+                    }
+                }
+            }
+
+            let journal_path = if has_manifest {
+                dir.join(JOURNAL)
+            } else {
+                dir.join(PATCH)
+            };
+            if journal_path.try_exists()? {
+                match self.read_journal(&journal_path, &id) {
+                    Ok(journal) => {
+                        if file_count == 0 {
+                            file_count = journal.entries.len();
+                        }
+                        pending = journal.pending();
+                        status = if pending {
+                            format!("pending:{}", journal.status)
+                        } else {
+                            journal.status
+                        };
+                    }
+                    Err(_) => {
+                        pending = true;
+                        status = "corrupt_journal".to_owned();
+                    }
+                }
+            }
+
+            items.push(SnapshotListItem {
+                snapshot_id: id,
+                status,
+                pending,
+                file_count,
+                files_preview,
+            });
+        }
+        Ok(items)
     }
 
     fn operation_lock(&self, trash: &Path) -> Result<File, SnapshotError> {

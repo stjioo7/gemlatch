@@ -100,18 +100,18 @@ def _verify_modes(exe, log, allowlist, base):
     process, health = _spawn_server(exe, safe_root, allowlist, safe_port, safe_key, False)
     try:
         key = safe_key.read_text(encoding="ascii").strip()
-        assert health["tools"] == 8, health
+        assert health["tools"] == 15, health
         assert health.get("shell_exec") is False, health
         reply = _rpc_port(safe_port, key, "tools/list")
         names = [tool["name"] for tool in reply["result"]["tools"]]
-        assert len(names) == 8 and "shell_exec" not in names, names
+        assert len(names) == 15 and "shell_exec" not in names, names
         reply = _rpc_port(
             safe_port, key, "tools/call",
             {"name": "shell_exec", "arguments": {"command": "echo should-not-run"}},
         )
         assert "error" in reply, reply
         log(
-            "safe-mode spawn (no flag): tools=8 shell_exec=false; "
+            "safe-mode spawn (no flag): tools=15 shell_exec=false; "
             f"direct shell_exec rejected code={reply['error'].get('code')}"
         )
     finally:
@@ -127,11 +127,11 @@ def _verify_modes(exe, log, allowlist, base):
     )
     try:
         key = enabled_key.read_text(encoding="ascii").strip()
-        assert health["tools"] == 9, health
+        assert health["tools"] == 16, health
         assert health.get("shell_exec") is True, health
         reply = _rpc_port(enabled_port, key, "tools/list")
         names = [tool["name"] for tool in reply["result"]["tools"]]
-        assert len(names) == 9 and "shell_exec" in names, names
+        assert len(names) == 16 and "shell_exec" in names, names
         command = "[Console]::WriteLine('ok')" if sys.platform == "win32" else "printf 'ok\\n'"
         reply = _rpc_port(
             enabled_port, key, "tools/call",

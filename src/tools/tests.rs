@@ -211,17 +211,13 @@ mod mcp_tests {
                                 path: "note.txt".into(),
                                 old_str: "Inspect".into(),
                                 new_str: "Mutated".into(),
-                                expect: None,
-                                expected_sha256: None,
-                                create: false,
+                                ..Default::default()
                             },
                             PatchEdit {
                                 path: "new.txt".into(),
-                                old_str: String::new(),
                                 new_str: "created".into(),
-                                expect: None,
-                                expected_sha256: None,
                                 create: true,
+                                ..Default::default()
                             },
                         ],
                         verify: None,
@@ -301,9 +297,7 @@ mod mcp_tests {
                         path: "note.txt".into(),
                         old_str: "Inspect".into(),
                         new_str: "Updated".into(),
-                        expect: None,
-                        expected_sha256: None,
-                        create: false,
+                        ..Default::default()
                     }],
                     verify: None,
                 },
@@ -328,7 +322,7 @@ mod mcp_tests {
         );
         assert_eq!(safe.supported_protocol_versions().len(), 2);
         let safe_defs = tool_definitions(false);
-        assert_eq!(safe_defs.len(), 8);
+        assert_eq!(safe_defs.len(), 15);
         assert_eq!(
             safe_defs
                 .iter()
@@ -336,11 +330,18 @@ mod mcp_tests {
                 .collect::<Vec<_>>(),
             [
                 "workspace_snapshot",
+                "find_files",
+                "list_presets",
+                "list_snapshots",
                 "code_outline",
                 "code_search",
                 "batch_read",
                 "git_diff",
+                "git_log",
+                "git_show",
+                "git_blame",
                 "safe_patch",
+                "file_ops",
                 "scoped_exec",
                 "rollback_last",
             ]
@@ -357,7 +358,7 @@ mod mcp_tests {
                 .contains("full mode")
         );
         let full_defs = tool_definitions(true);
-        assert_eq!(full_defs.len(), 9);
+        assert_eq!(full_defs.len(), 16);
         assert_eq!(
             full_defs
                 .iter()
@@ -365,11 +366,18 @@ mod mcp_tests {
                 .collect::<Vec<_>>(),
             [
                 "workspace_snapshot",
+                "find_files",
+                "list_presets",
+                "list_snapshots",
                 "code_outline",
                 "code_search",
                 "batch_read",
                 "git_diff",
+                "git_log",
+                "git_show",
+                "git_blame",
                 "safe_patch",
+                "file_ops",
                 "scoped_exec",
                 "shell_exec",
                 "rollback_last",
@@ -379,8 +387,8 @@ mod mcp_tests {
 
         for (index, tool) in full_defs.iter().enumerate() {
             let wire = serde_json::to_value(tool).unwrap();
-            assert_eq!(wire["annotations"]["readOnlyHint"], index < 5);
-            assert_eq!(wire["annotations"]["destructiveHint"], index >= 5);
+            assert_eq!(wire["annotations"]["readOnlyHint"], index < 11);
+            assert_eq!(wire["annotations"]["destructiveHint"], index >= 11);
             assert_eq!(wire["inputSchema"]["type"], "object");
             assert_eq!(wire["inputSchema"]["additionalProperties"], false);
         }
@@ -864,11 +872,9 @@ mod mcp_tests {
                 SafePatchArgs {
                     edits: vec![crate::tools::PatchEdit {
                         path: "@shots/new.txt".into(),
-                        old_str: String::new(),
                         new_str: "bad".into(),
-                        expect: None,
-                        expected_sha256: None,
                         create: true,
+                        ..Default::default()
                     }],
                     verify: None,
                 },
@@ -889,6 +895,71 @@ mod mcp_tests {
         assert!(
             !instr.contains(&shots.to_string_lossy().to_string()),
             "SERVER_INSTRUCTIONS leaked raw host path: {instr}"
+        );
+
+        for name in [
+            "find_files",
+            "list_presets",
+            "list_snapshots",
+            "git_log",
+            "git_show",
+            "git_blame",
+        ] {
+            let def = mcp
+                .get_tool(name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let wire = serde_json::to_value(&def).unwrap();
+            assert_eq!(wire["annotations"]["readOnlyHint"], true, "{name}");
+            assert_eq!(wire["annotations"]["destructiveHint"], false, "{name}");
+            assert_eq!(wire["annotations"]["idempotentHint"], true, "{name}");
+            assert_eq!(wire["annotations"]["openWorldHint"], false, "{name}");
+        }
+
+        let find_def = mcp.get_tool("find_files").unwrap();
+        let find_schema = serde_json::to_value(&find_def.input_schema).unwrap();
+        assert!(find_schema.get("$defs").is_none(), "{find_schema}");
+        let file_type_enum = find_schema["properties"]["file_type"]["enum"]
+            .as_array()
+            .expect("find_files.file_type should inline enum");
+        assert!(file_type_enum.iter().any(|v| v == "file"));
+        assert!(file_type_enum.iter().any(|v| v == "dir"));
+        assert!(file_type_enum.iter().any(|v| v == "any"));
+        let sort_by_enum = find_schema["properties"]["sort_by"]["enum"]
+            .as_array()
+            .expect("find_files.sort_by should inline enum");
+        assert!(sort_by_enum.iter().any(|v| v == "path"));
+        assert!(sort_by_enum.iter().any(|v| v == "mtime"));
+
+        let fops_def = mcp.get_tool("file_ops").unwrap();
+        let fops_wire = serde_json::to_value(&fops_def).unwrap();
+        assert_eq!(fops_wire["annotations"]["readOnlyHint"], false);
+        assert_eq!(fops_wire["annotations"]["destructiveHint"], true);
+        let fops_schema = serde_json::to_value(&fops_def.input_schema).unwrap();
+        assert!(fops_schema.get("$defs").is_none(), "{fops_schema}");
+        let op_enum = fops_schema["properties"]["ops"]["items"]["properties"]["op"]["enum"]
+            .as_array()
+            .expect("file_ops.ops[].op should inline enum");
+        assert_eq!(
+            op_enum,
+            &vec![serde_json::json!("move"), serde_json::json!("delete")]
+        );
+
+        let outline_def = mcp.get_tool("code_outline").unwrap();
+        let outline_schema = serde_json::to_value(&outline_def.input_schema).unwrap();
+        assert!(outline_schema.get("$defs").is_none(), "{outline_schema}");
+        let lang_enum = outline_schema["properties"]["languages"]["items"]["enum"]
+            .as_array()
+            .expect("code_outline.languages.items should inline enum");
+        assert_eq!(
+            lang_enum,
+            &vec![
+                serde_json::json!("rust"),
+                serde_json::json!("ts"),
+                serde_json::json!("tsx"),
+                serde_json::json!("java"),
+                serde_json::json!("go"),
+                serde_json::json!("python"),
+            ]
         );
     }
 
@@ -1113,9 +1184,7 @@ mod mcp_tests {
                         path: external_existing.to_string_lossy().into_owned(),
                         old_str: "untouched".into(),
                         new_str: "pwned".into(),
-                        expect: None,
-                        expected_sha256: None,
-                        create: false,
+                        ..Default::default()
                     }],
                     verify: None,
                 },
@@ -1133,11 +1202,9 @@ mod mcp_tests {
                 crate::tools::SafePatchArgs {
                     edits: vec![crate::tools::PatchEdit {
                         path: external_new.to_string_lossy().into_owned(),
-                        old_str: String::new(),
                         new_str: "pwned".into(),
-                        expect: None,
-                        expected_sha256: None,
                         create: true,
+                        ..Default::default()
                     }],
                     verify: None,
                 },

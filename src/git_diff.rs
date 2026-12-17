@@ -411,7 +411,7 @@ pub async fn diff(
     }
 }
 
-fn hide_sensitive_diffs(raw: &str, root: &Path, redactor: &Redactor) -> String {
+pub(crate) fn hide_sensitive_diffs(raw: &str, root: &Path, redactor: &Redactor) -> String {
     if !redactor.blocks_sensitive_files() {
         return raw.to_owned();
     }

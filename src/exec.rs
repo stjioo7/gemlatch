@@ -145,6 +145,18 @@ struct Preset {
     arg_pattern: Option<Regex>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetSummary {
+    pub name: String,
+    pub program: String,
+    pub fixed_args: Vec<String>,
+    pub default_args: Vec<String>,
+    pub allow_extra_args: bool,
+    pub allowed_subcommands: Vec<String>,
+    pub allowed_arg_pattern: Option<String>,
+    pub read_only: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct AllowlistExecutor {
     sandbox: SandboxPath,
@@ -296,6 +308,28 @@ impl AllowlistExecutor {
 
     pub fn max_response_bytes(&self) -> usize {
         self.max_response_bytes
+    }
+
+    pub fn max_timeout_ms(&self) -> u64 {
+        self.max_timeout_ms
+    }
+
+    /// Introspection summary of configured `scoped_exec` presets without
+    /// exposing host paths or environment variables.
+    pub fn preset_summaries(&self) -> Vec<PresetSummary> {
+        self.presets
+            .iter()
+            .map(|(name, preset)| PresetSummary {
+                name: name.clone(),
+                program: preset.config.program.clone(),
+                fixed_args: preset.config.fixed_args.clone(),
+                default_args: preset.config.default_args.clone(),
+                allow_extra_args: extra_args_allowed(&preset.config),
+                allowed_subcommands: preset.config.allowed_subcommands.clone(),
+                allowed_arg_pattern: preset.config.allowed_arg_pattern.clone(),
+                read_only: preset.config.read_only,
+            })
+            .collect()
     }
 
     /// Redaction settings from `[redaction]` in allowlist.toml.
@@ -478,10 +512,7 @@ impl AllowlistExecutor {
             .presets
             .get(name)
             .ok_or_else(|| ExecError::UnknownPreset(name.into()))?;
-        let extra_allowed = preset
-            .config
-            .allow_extra_args
-            .unwrap_or(!preset.config.allowed_subcommands.is_empty());
+        let extra_allowed = extra_args_allowed(&preset.config);
         if !args.is_empty() && !extra_allowed {
             return Err(ExecError::Rejected(format!(
                 "preset {name} does not allow extra arguments"
@@ -502,6 +533,12 @@ impl AllowlistExecutor {
         }
         Ok((&preset.config, final_args))
     }
+}
+
+fn extra_args_allowed(config: &PresetConfig) -> bool {
+    config
+        .allow_extra_args
+        .unwrap_or(!config.allowed_subcommands.is_empty())
 }
 
 fn program_name(program: &str) -> String {
